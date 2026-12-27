@@ -1,0 +1,217 @@
+// menu.cpp: the in-game pause menu: Return to Game, Options (display mode, window size, render resolution, anti-aliasing,
+// anisotropic filtering, texture filtering, upscaler, sharpness, frame rate) and Exit Game. Every change is applied at once and
+// written to display.cfg. Our own code; the text is drawn with the Windows fonts into a picture that the Direct3D presenter shows over the game.
+#include "menu.h"
+#include "gpu.h"
+#include "display.h"
+#include "pad.h"
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+#include <vector>
+#include <algorithm>
+#include <cstdarg>
+extern uint64_t g_flips;
+static inline uint64_t g_flips_for_menu() { return g_flips; }
+
+#ifndef _WIN32
+bool menu_requested() { return false; }
+void menu_run() {}
+#else
+#define WIN32_LEAN_AND_MEAN
+#ifndef NOMINMAX
+#define NOMINMAX      // so that std::min and std::max work with MSVC
+#endif
+#include <windows.h>
+
+namespace {
+enum Scr { S_MAIN = 0, S_OPT = 1, S_EXIT = 2 };
+int g_scr = S_MAIN; int g_sel[3] = { 0, 0, 0 };
+bool g_dirty = true;
+
+const int kRenderH[] = { 720, 1080, 1440, 2160 };
+const int kWinH[] = { 720, 900, 1080, 1200, 1440, 1620 };
+const int kMsaa[] = { 1, 2, 4, 8 };
+const int kAniso[] = { 1, 2, 4, 8, 16 };
+enum Opt { O_MODE, O_WINSIZE, O_RENDER, O_AA, O_ANISO, O_TEXF, O_UPS, O_SHARP, O_FPS, O_BACK, O_COUNT };
+
+template <size_t N> int idx_of(const int (&a)[N], int v) { int best = 0; for (size_t i = 0; i < N; i++) if (std::abs(a[i] - v) < std::abs(a[best] - v)) best = (int)i; return best; }
+
+std::vector<int> win_heights() { std::vector<int> v; int mx = display_max_window_height(); for (int h : kWinH) if (h <= mx) v.push_back(h); if (v.empty()) v.push_back(mx > 240 ? mx : 720); return v; }
+
+struct Row { std::string label, value; bool enabled = true, arrows = false; };
+
+std::string fmt(const char* f, ...) { char b[200]; va_list ap; va_start(ap, f); vsnprintf(b, sizeof b, f, ap); va_end(ap); return b; }
+
+void options_rows(std::vector<Row>& rows) {
+    const DispCfg& c = display_cfg();
+    rows.assign(O_COUNT, Row());
+    bool fs = c.fullscreen != 0;
+    rows[O_MODE] = { "Display mode", fs ? "Fullscreen" : "Windowed", true, true };
+    rows[O_WINSIZE] = { "Window size", fmt("%d x %d", c.win_h * 4 / 3, c.win_h), !fs, !fs };
+    rows[O_RENDER] = { "Render resolution", c.render_h >= 2160 ? "2160p (4K)" : fmt("%dp", c.render_h), true, true };
+    rows[O_AA] = { "Anti-aliasing", c.msaa <= 1 ? "Off" : fmt("MSAA %dx", c.msaa), true, true };
+    rows[O_ANISO] = { "Anisotropic filtering", c.aniso <= 1 ? "Off" : fmt("%dx", c.aniso), c.tex_filter != 0, c.tex_filter != 0 };
+    rows[O_TEXF] = { "Texture filtering", c.tex_filter ? "Smooth" : "Pixelated", true, true };
+    rows[O_UPS] = { "Upscaler", c.upscaler ? "Sharp (FSR-style)" : "Off", true, true };
+    rows[O_SHARP] = { "Sharpness", c.sharpness <= 0 ? "Off" : fmt("%d", c.sharpness), c.upscaler != 0, c.upscaler != 0 };
+    rows[O_FPS] = { "Frame rate", c.fps_limit >= 60 ? "60 fps" : "30 fps (recommended)", true, true };
+    rows[O_BACK] = { "Back", "", true, false };
+}
+
+void log_change(const char* what) { fprintf(stderr, "[menu] %s (saved to display.cfg)\n", what); display_cfg_save(); }
+
+void adjust(int row, int dir) {
+    DispCfg& c = display_cfg_mut();
+    switch (row) {
+    case O_MODE: { bool on = !(c.fullscreen != 0); c.fullscreen = on; display_set_fullscreen(on); log_change(on ? "display mode: fullscreen" : "display mode: windowed"); break; }
+    case O_WINSIZE: { if (c.fullscreen) break; auto v = win_heights(); int i = 0; for (size_t k = 0; k < v.size(); k++) if (std::abs(v[k] - c.win_h) < std::abs(v[i] - c.win_h)) i = (int)k;
+        i = std::min((int)v.size() - 1, std::max(0, i + dir)); c.win_h = v[i]; display_set_window_height(c.win_h); log_change(fmt("window height: %d", c.win_h).c_str()); break; }
+    case O_RENDER: { int i = std::min(3, std::max(0, idx_of(kRenderH, c.render_h) + dir)); c.render_h = kRenderH[i]; gpu_apply_settings(); log_change(fmt("render height: %d", c.render_h).c_str()); break; }
+    case O_AA: { int i = std::min(3, std::max(0, idx_of(kMsaa, c.msaa) + dir)); c.msaa = kMsaa[i]; gpu_apply_settings(); log_change(fmt("anti-aliasing: msaa %d", c.msaa).c_str()); break; }
+    case O_ANISO: { if (!c.tex_filter) break; int i = std::min(4, std::max(0, idx_of(kAniso, c.aniso) + dir)); c.aniso = kAniso[i]; gpu_apply_settings(); log_change(fmt("anisotropy: %d", c.aniso).c_str()); break; }
+    case O_TEXF: { c.tex_filter = c.tex_filter ? 0 : 1; gpu_apply_settings(); log_change(c.tex_filter ? "texture filtering: smooth" : "texture filtering: pixelated"); break; }
+    case O_UPS: { c.upscaler = c.upscaler ? 0 : 1; log_change(c.upscaler ? "upscaler: on" : "upscaler: off"); break; }
+    case O_SHARP: { if (!c.upscaler) break; c.sharpness = std::min(10, std::max(0, c.sharpness + dir)); log_change(fmt("sharpness: %d", c.sharpness).c_str()); break; }
+    case O_FPS: { int want = c.fps_limit >= 60 ? 30 : 60; c.fps_limit = want; log_change(fmt("frame rate: %d fps", want).c_str()); break; }
+    default: break;
+    }
+    g_dirty = true;
+}
+
+// ---- drawing ----
+struct Fonts { HFONT title = nullptr, item = nullptr, small = nullptr; };
+HFONT mkfont(int px, int weight) { return CreateFontA(-px, 0, 0, 0, weight, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY, VARIABLE_PITCH | FF_SWISS, "Segoe UI"); }
+
+struct Txt { std::string s; int x, y, w, h; UINT fmt; COLORREF col; int font; };
+
+void render_menu(int cw, int ch) {
+    const DispCfg& cfg = display_cfg();
+    const int fs = std::min(56, std::max(14, ch / 30)), pad = fs, rowh = fs * 17 / 10;
+    std::vector<Row> rows; std::string title, hint; std::vector<std::pair<std::string, COLORREF>> notes;
+    const COLORREF WHITE = RGB(255, 255, 255), GOLD = RGB(255, 214, 64), GREY = RGB(170, 175, 185), WARN = RGB(255, 150, 60);
+    if (g_scr == S_MAIN) {
+        title = "PAUSED"; rows = { { "Return to Game", "" }, { "Options", "" }, { "Exit Game", "" } };
+        hint = "Up / Down: choose     Enter or A: accept     Esc or View: return to game";
+    } else if (g_scr == S_EXIT) {
+        title = "EXIT THE GAME?"; rows = { { "No, keep playing", "" }, { "Yes, exit", "" } };
+        hint = "Up / Down: choose     Enter or A: accept     Esc or B: back";
+    } else {
+        title = "OPTIONS"; options_rows(rows);
+        hint = "Up / Down: choose     Left / Right: change     Esc or B: back";
+        if (cfg.fps_limit >= 60) { notes.push_back({ "The game was made to run at 30 fps. At 60 fps some bugs can happen,", WARN });
+                                   notes.push_back({ "for example in level 1 you can be pulled back from the pool ledge.", WARN });
+                                   notes.push_back({ "Go back to 30 fps if something looks wrong.", WARN }); }
+        else notes.push_back({ "30 fps is how the game was made and is the recommended setting.", GREY });
+        notes.push_back({ "Changes apply at once and are saved to display.cfg.", GREY });
+    }
+    const int n = (int)rows.size();
+    int pw = std::min(cw - 20, fs * 33), titleh = fs * 2, noteh = (int)notes.size() * (fs * 10 / 8), hinth = fs * 2;
+    int ph = pad + titleh + n * rowh + (notes.empty() ? 0 : fs / 2 + noteh) + hinth;
+    if (pw < 100 || ph > ch - 10) { ph = std::min(ph, ch - 10); }
+    HDC dc = CreateCompatibleDC(nullptr);
+    BITMAPINFO bi = {}; bi.bmiHeader.biSize = sizeof bi.bmiHeader; bi.bmiHeader.biWidth = pw; bi.bmiHeader.biHeight = -ph; bi.bmiHeader.biPlanes = 1; bi.bmiHeader.biBitCount = 32; bi.bmiHeader.biCompression = BI_RGB;
+    void* bits = nullptr; HBITMAP bmp = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
+    if (!bmp || !bits) { if (bmp) DeleteObject(bmp); DeleteDC(dc); return; }
+    HGDIOBJ oldbmp = SelectObject(dc, bmp); memset(bits, 0, (size_t)pw * ph * 4);
+    HFONT ft = mkfont(fs * 13 / 10, FW_BOLD), fi = mkfont(fs, FW_SEMIBOLD), fsm = mkfont(fs * 78 / 100, FW_NORMAL);
+    SetBkMode(dc, TRANSPARENT);
+    // panel picture (premultiplied RGBA, bytes R G B A)
+    std::vector<uint32_t> px((size_t)pw * ph);
+    auto put = [&](int x, int y, int r, int g, int b, int a) { if (x < 0 || y < 0 || x >= pw || y >= ph) return; px[(size_t)y * pw + x] = (uint32_t)(r * a / 255) | ((uint32_t)(g * a / 255) << 8) | ((uint32_t)(b * a / 255) << 16) | ((uint32_t)a << 24); };
+    for (int y = 0; y < ph; y++) for (int x = 0; x < pw; x++) put(x, y, 10, 14, 24, 228);
+    for (int t = 0; t < 2; t++) for (int x = 0; x < pw; x++) { put(x, t, 90, 110, 150, 255); put(x, ph - 1 - t, 90, 110, 150, 255); }
+    for (int t = 0; t < 2; t++) for (int y = 0; y < ph; y++) { put(t, y, 90, 110, 150, 255); put(pw - 1 - t, y, 90, 110, 150, 255); }
+    int sel = g_sel[g_scr]; if (sel >= n) sel = n - 1;
+    int y0 = pad + titleh;
+    for (int r = 0; r < n; r++) if (r == sel) for (int y = y0 + r * rowh; y < y0 + (r + 1) * rowh - 2; y++) for (int x = pad / 2; x < pw - pad / 2; x++) put(x, y, 70, 56, 10, 240);
+    // text
+    auto draw = [&](HFONT f, const std::string& s, int x, int y, int w, int h, UINT fl, COLORREF col) { SelectObject(dc, f); SetTextColor(dc, col); RECT rc = { x, y, x + w, y + h }; DrawTextA(dc, s.c_str(), (int)s.size(), &rc, fl | DT_NOPREFIX | DT_SINGLELINE | DT_VCENTER); };
+    draw(ft, title, 0, pad / 2, pw, titleh, DT_CENTER, GOLD);
+    for (int r = 0; r < n; r++) {
+        const Row& rw = rows[r]; bool s = r == sel; COLORREF col = !rw.enabled ? RGB(120, 125, 135) : (s ? GOLD : WHITE);
+        draw(fi, rw.label, pad, y0 + r * rowh, pw - 2 * pad, rowh - 2, DT_LEFT, col);
+        if (!rw.value.empty()) { std::string v = (rw.arrows && s) ? "<  " + rw.value + "  >" : rw.value; draw(fi, v, pad, y0 + r * rowh, pw - 2 * pad, rowh - 2, DT_RIGHT, col); }
+    }
+    int ny = y0 + n * rowh + fs / 2;
+    for (auto& nt : notes) { draw(fsm, nt.first, pad, ny, pw - 2 * pad, fs * 10 / 8, DT_LEFT, nt.second); ny += fs * 10 / 8; }
+    draw(fsm, hint, 0, ph - hinth, pw, hinth - fs / 4, DT_CENTER, GREY);
+    GdiFlush();
+    const uint32_t* tp = (const uint32_t*)bits;
+    for (size_t i = 0; i < (size_t)pw * ph; i++) {
+        uint32_t t = tp[i] & 0xffffff; if (!t) continue;
+        int tb = t & 255, tg = (t >> 8) & 255, tr = (t >> 16) & 255, ta = std::max(tr, std::max(tg, tb)), inv = 255 - ta; uint32_t d = px[i];
+        int dr = d & 255, dg = (d >> 8) & 255, db = (d >> 16) & 255, da = (d >> 24) & 255;
+        px[i] = (uint32_t)(tr + dr * inv / 255) | ((uint32_t)(tg + dg * inv / 255) << 8) | ((uint32_t)(tb + db * inv / 255) << 16) | ((uint32_t)(ta + da * inv / 255) << 24);
+    }
+    SelectObject(dc, oldbmp); DeleteObject(ft); DeleteObject(fi); DeleteObject(fsm); DeleteObject(bmp); DeleteDC(dc);
+    gpu_set_overlay(px.data(), pw, ph, (cw - pw) / 2, std::max(0, (ch - ph) / 2), 0.55f);
+}
+
+// ---- input ----
+struct Btn { bool down = false, prev = false; DWORD since = 0, last = 0; };
+bool edge(Btn& b, bool now, bool repeat) {
+    DWORD t = GetTickCount(); bool fire = false;
+    if (now && !b.prev) { fire = true; b.since = b.last = t; }
+    else if (now && repeat && t - b.since > 420 && t - b.last > 90) { fire = true; b.last = t; }
+    b.prev = now; return fire;
+}
+bool anykey_ok() { return display_key_down(VK_RETURN) || display_key_down(VK_SPACE) || (pad_menu_state() & (2 | 4 | 8)); }
+}  // namespace
+
+bool menu_requested() {
+    static bool prev_esc = false;
+    if (!gpu_overlay_available()) return false;
+    bool down = display_key_down(VK_ESCAPE), tap = display_key_pressed_since(VK_ESCAPE);
+    bool esc_edge = (down || tap) && !prev_esc; prev_esc = down;
+    bool view = (pad_menu_edges() & 1) != 0;
+    return esc_edge || view;
+}
+
+void menu_run() {
+    fprintf(stderr, "[menu] opened at flip %llu\n", (unsigned long long)g_flips_for_menu());
+    display_cfg_mut().fullscreen = display_is_fullscreen() ? 1 : 0;
+    g_scr = S_MAIN; g_sel[0] = 0; g_dirty = true;
+    Btn bup, bdn, blf, brt, bok, bbk;
+    bup.prev = bdn.prev = blf.prev = brt.prev = bok.prev = bbk.prev = true;   // whatever is held now (the key that opened the menu) does not count until it is let go
+    pad_menu_edges();
+    int lw = 0, lh = 0; DWORD lastdraw = 0; bool close = false;
+    while (!close) {
+        int cw, ch; gpu_client_size(cw, ch);
+        if (cw != lw || ch != lh) { lw = cw; lh = ch; g_dirty = true; }
+        if (g_dirty && cw > 0 && ch > 0) { render_menu(cw, ch); gpu_present_again(); g_dirty = false; lastdraw = GetTickCount(); }
+        else if (GetTickCount() - lastdraw > 400) { gpu_present_again(); lastdraw = GetTickCount(); }
+        Sleep(8);
+        uint32_t ps = pad_menu_state(), pe = pad_menu_edges();
+        bool focus = display_have_focus();
+        auto K = [&](int vk) { return focus && display_key_down(vk); };
+        bool up = edge(bup, K(VK_UP) || (ps & 16) || (pe & 16), true), dn = edge(bdn, K(VK_DOWN) || (ps & 32) || (pe & 32), true);
+        bool lf = edge(blf, K(VK_LEFT) || (ps & 64) || (pe & 64), true), rt = edge(brt, K(VK_RIGHT) || (ps & 128) || (pe & 128), true);
+        bool ok = edge(bok, K(VK_RETURN) || K(VK_SPACE) || (ps & (2 | 8)) || (pe & (2 | 8)), false);
+        bool bk = edge(bbk, K(VK_ESCAPE) || (ps & (1 | 4)) || (pe & (1 | 4)), false);
+        if (!(up || dn || lf || rt || ok || bk)) continue;
+        std::vector<Row> rows; int n = g_scr == S_MAIN ? 3 : g_scr == S_EXIT ? 2 : O_COUNT; int& sel = g_sel[g_scr];
+        if (up) { sel = (sel + n - 1) % n; if (g_scr == S_OPT) { int tries = 0; options_rows(rows); while (!rows[sel].enabled && rows[sel].value.size() && tries++ < n) sel = (sel + n - 1) % n; } }
+        if (dn) { sel = (sel + 1) % n; if (g_scr == S_OPT) { int tries = 0; options_rows(rows); while (!rows[sel].enabled && rows[sel].value.size() && tries++ < n) sel = (sel + 1) % n; } }
+        g_dirty = true;
+        if (g_scr == S_MAIN) {
+            if (bk) close = true;
+            else if (ok) { if (sel == 0) close = true; else if (sel == 1) { g_scr = S_OPT; g_sel[S_OPT] = 0; } else { g_scr = S_EXIT; g_sel[S_EXIT] = 0; } }
+        } else if (g_scr == S_EXIT) {
+            if (bk) g_scr = S_MAIN;
+            else if (ok) { if (sel == 0) g_scr = S_MAIN; else { fprintf(stderr, "[menu] exit requested\n"); fflush(stderr); ExitProcess(0); } }
+        } else {
+            if (bk) { g_scr = S_MAIN; g_sel[S_MAIN] = 1; }
+            else if (sel == O_BACK) { if (ok) { g_scr = S_MAIN; g_sel[S_MAIN] = 1; } }
+            else if (lf) adjust(sel, -1);
+            else if (rt) adjust(sel, +1);
+            else if (ok) adjust(sel, +1);
+        }
+    }
+    gpu_set_overlay(nullptr, 0, 0, 0, 0, 0.f); gpu_present_again();
+    for (int i = 0; i < 120 && (anykey_ok() || display_key_down(VK_ESCAPE) || (pad_menu_state() & 5)); i++) Sleep(8);   // let go of the buttons before the game sees them
+    pad_menu_edges();
+    fprintf(stderr, "[menu] closed\n");
+}
+#endif

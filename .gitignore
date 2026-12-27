@@ -1,0 +1,14 @@
+# build output and private working files: nothing from the game, nothing derived from it, goes in the repo
+target/
+logs/
+work/
+release/
+save/
+screenshots/
+snapshots/
+GAME/
+DragonSDK/
+InstructionManual/
+*.vmu
+display.cfg
+watch.txt
