@@ -47,8 +47,8 @@ INCBIN(art_bat1, "art/bat1.png")
 INCBIN(art_bat2, "art/bat2.png")
 INCBIN(art_overlay, "art/overlay.png")
 
-static const wchar_t* LAUNCHER_VERSION = L"n6 launcher4";     // shown top left: change it with each launcher patch
-static const wchar_t* GAME_VERSION = L"0.6.1";                 // the release number of the game build
+static const wchar_t* LAUNCHER_VERSION = L"n6 launcher6";     // shown top left: change it with each launcher patch
+static const wchar_t* GAME_VERSION = L"0.7.0";                 // the release number of the game build
 static const int SW = 960, SH = 540;          // the window's picture area: the art is made at exactly this size
 enum { WM_LOGTEXT = WM_APP + 1, WM_STATUS, WM_FINISHED };
 
@@ -311,6 +311,23 @@ static bool makeShortcut(const ws& file, const ws& target, const ws& args, const
 }
 static ws iniPath() { return installed() || !g_setupMode ? join(g_game, L"launcher.ini") : join(g_exeDir, L"launcher.ini"); }
 
+// The game plays some of its sound as CD audio tracks. Copy them from the disc image the player chose into the install (game\cdaudio\trackNN.raw), on this PC only,
+// so the game no longer needs the disc folder to play. Returns the number of tracks copied (-1 = the .gdi could not be read).
+static int copyCdAudio(const ws& gdiFile, const ws& outDir, FILE* lf) {
+    FILE* f = _wfopen(gdiFile.c_str(), L"rb"); if (!f) return -1;
+    ws folder = parentOf(gdiFile); makeDirs(outDir); char line[512]; int first = 1, n = 0, bad = 0;
+    while (fgets(line, sizeof line, f)) {
+        if (first) { first = 0; continue; }
+        int num = 0, type = 0, sector = 0; long lba = 0, off = 0; char fn[400] = {};
+        if (sscanf(line, "%d %ld %d %d \"%399[^\"]\" %ld", &num, &lba, &type, &sector, fn, &off) < 5 || type != 0) continue;
+        wchar_t nm[32]; swprintf(nm, 32, L"track%02d.raw", num);
+        if (CopyFileW(join(folder, u8w(fn)).c_str(), join(outDir, nm).c_str(), FALSE)) n++; else { bad++; emit(lf, L"Could not copy CD audio track " + std::to_wstring(num) + L"\n"); }
+        if (g_cancel) break;
+    }
+    fclose(f); emit(lf, L"CD audio: " + std::to_wstring(n) + L" tracks copied, " + std::to_wstring(bad) + L" failed.\n");
+    return n;
+}
+
 static DWORD WINAPI installThread(LPVOID) {
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     makeDirs(join(g_game, L"logs")); FILE* lf = _wfopen(join(join(g_game, L"logs"), L"install.log").c_str(), L"wb");
@@ -339,13 +356,25 @@ static DWORD WINAPI installThread(LPVOID) {
             if (i == 2 && !exists(join(join(work, L"gen"), L"table.cpp"))) { why = L"The translator made no output."; break; }
         }
         if (!why.empty() || g_cancel) break;
+        stage(L"Copying the game's CD sound tracks...");
+        if (copyCdAudio(g_gdi, join(join(g_game, L"game"), L"cdaudio"), lf) <= 0) emit(lf, L"No CD audio was copied: the game will look for it in the disc folder instead.\n");      // not fatal
+        if (g_cancel) { why = L"Stopped."; break; }
         stage(L"Preparing the build...");
         if (!copyTree(join(join(g_tools, L"source"), L"runtime"), join(work, L"src"))) { why = L"Could not copy the game runtime into the work folder."; break; }
         std::vector<std::string> rt, gen;
         for (auto& f : listFiles(join(work, L"src"), L"*.cpp")) rt.push_back(w8u(f));
         for (auto& f : listFiles(join(work, L"gen"), L"lift_*.cpp")) gen.push_back(w8u(f));
         gen.push_back("table.cpp"); gen.push_back("imports.cpp");
-        { std::string nt = ninja_text(rt, gen); FILE* nf = _wfopen(join(work, L"build.ninja").c_str(), L"wb"); if (!nf) { why = L"Could not write the build file."; break; } fwrite(nt.data(), 1, nt.size(), nf); fclose(nf); }
+        bool haveIcon = false;      // the game's axe icon: compiled here first, so a problem with it can never stop the build
+        if (exists(join(join(work, L"src"), L"nmcii.rc")) && exists(join(join(work, L"src"), L"nmcii.ico"))) {
+            CreateDirectoryW(join(work, L"obj").c_str(), nullptr);
+            Step ist = {L"icon", q(join(g_cxxDir, L"llvm-windres.exe")) + L" -I src src\\nmcii.rc -O coff -o obj\\nmcii_res.o", work, 49, 50, false, false};
+            DWORD irc = runStep(ist, lf);
+            haveIcon = (irc == 0 && exists(join(join(work, L"obj"), L"nmcii_res.o")));
+            emit(lf, haveIcon ? L"Game icon ready.\n" : L"The game icon could not be added: the game will have the plain icon.\n");
+        }
+        if (g_cancel) { why = L"Stopped."; break; }
+        { std::string nt = ninja_text(rt, gen, haveIcon); FILE* nf = _wfopen(join(work, L"build.ninja").c_str(), L"wb"); if (!nf) { why = L"Could not write the build file."; break; } fwrite(nt.data(), 1, nt.size(), nf); fclose(nf); }
         emit(lf, L"Build file written: " + std::to_wstring(rt.size()) + L" runtime files and " + std::to_wstring(gen.size()) + L" translated files.\n");
         stage(L"Building the game (10 to 30 minutes)...");
         DWORD rc = 1;

@@ -18,7 +18,7 @@ HOW TO INSTALL
      the game is unpacked and built for your PC during this step. Please leave the window open.
      One folder, NMCII, is made next to the zip you downloaded (not inside the unzipped folder). Everything is in it:
        bin                the game itself
-       game               your game's own files, unpacked from your disc
+       game               your game's own files, unpacked from your disc, and its CD sound tracks (about 230 MB, in game\cdaudio)
        save               your saved games (the memory card)
        logs, screenshots  messages for bug reports, and the pictures you take
   5. When it is done a shortcut called NMCII appears on your desktop, the unzipped download folder removes itself,
@@ -27,7 +27,7 @@ HOW TO INSTALL
 
 CONTROLS
   Keyboard and controllers work. The buttons are matched by position and can be changed: open input.cfg in the NMCII folder with Notepad.
-  Esc (or the View button on a controller) opens the menu: options (fullscreen, resolution, 30 or 60 fps, upscaling, anti-aliasing), return to the game, exit.
+  Esc (or the View button on a controller) opens the menu: options (fullscreen, resolution, 30 or 60 fps, upscaling, anti-aliasing, rumble), return to the game, exit.
   F11 = fullscreen, F12 = save a picture (pictures go in the "screenshots" folder).
   The game was made for 30 frames a second. 30 is the default, because at 60 the game's own logic misbehaves in a few places.
   Your display choices are saved in display.cfg next to the game; delete that file to go back to the defaults.
@@ -42,7 +42,7 @@ REMOVING IT
   To install again, unzip a new download and run the launcher: it finds the existing NMCII next to it, and your saves stay.
 
 YOUR FILES
-  Your disc dump is only read, never copied or changed.
+  Your disc dump is only read and never changed. The installer copies the game's files and its CD sound tracks from it into the NMCII folder on your PC.
   The program does not contain the game: it is built from your copy on your own PC.
   Keep the installed folder to yourself: it holds files made from the game.
   This project is not connected to the owners of the game.

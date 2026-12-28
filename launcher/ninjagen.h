@@ -5,7 +5,7 @@
 #include <string>
 #include <vector>
 
-static inline std::string ninja_text(const std::vector<std::string>& runtime_cpp, const std::vector<std::string>& gen_cpp) {
+static inline std::string ninja_text(const std::vector<std::string>& runtime_cpp, const std::vector<std::string>& gen_cpp, bool icon = false) {
     const std::string flags = "--target=x86_64-w64-mingw32 -std=gnu++17 -DNDEBUG -w -fno-strict-aliasing -I src -I gen";
     std::string t;
     t += "# written by the NC2 launcher\nninja_required_version = 1.5\n";
@@ -15,6 +15,7 @@ static inline std::string ninja_text(const std::vector<std::string>& runtime_cpp
     std::string objs;
     for (const auto& f : runtime_cpp) { std::string o = "obj/rt_" + f.substr(0, f.rfind('.')) + ".o"; t += "build " + o + ": cxx_rt src/" + f + "\n"; objs += " " + o; }
     for (const auto& f : gen_cpp)     { std::string o = "obj/gen_" + f.substr(0, f.rfind('.')) + ".o"; t += "build " + o + ": cxx_gen gen/" + f + "\n"; objs += " " + o; }
+    if (icon) objs += " obj/nmcii_res.o";       // the game icon, already compiled by the launcher (a plain input file)
     t += "build nmcii.exe: link" + objs + "\ndefault nmcii.exe\n";
     return t;
 }

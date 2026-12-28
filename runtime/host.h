@@ -49,7 +49,6 @@ typedef void (*HleFn)(Cpu&);
 void hle_register(const char* name, HleFn fn);
 HleFn hle_find(const char* name);
 void hle_init_all();            // registers every implemented function
-extern int g_trace;             // 1 = print every OS call
 
 // argument helpers: r4..r7 then the stack (stack args start at r15+0 for the callee)
 #define ARG(i) (c.r[4 + (i)])
@@ -60,10 +59,7 @@ extern int g_trace;             // 1 = print every OS call
 // COM objects for the DirectX style interfaces (com.cpp)
 extern volatile uint32_t g_last_fn, g_last_pr;
 struct ThreadInfo { int id = 0; const char* name = ""; volatile uint32_t pr = 0, fn = 0; volatile uint64_t calls = 0; uint32_t* ring = nullptr; unsigned* ringn = nullptr; volatile bool inhost = false; };
-void fprof_start(); void fprof_stop(); void fprof_frame(uint64_t flip);   // per-frame count of the game functions that ran (logs/fprof.txt), while F8 records
-ThreadInfo* thread_info_at(int id);   // for the hitch sampler (null until that thread has made a call)
-// hitch log: per-thread time spent inside host calls and waiting for the big lock since the last frame
-extern thread_local uint64_t t_host_ns, t_slow_ns, t_yield_ns; extern thread_local const char* t_slow_name; extern thread_local uint32_t t_slow_pr; extern thread_local bool t_flip_done;
+void fcount_enable(); uint32_t fcount_get(uint32_t addr);   // always-on counters of game function entries (used by the rumble) and how often one ran
 extern std::vector<ThreadInfo*> g_threads;
 extern const char* g_cur_name;                       // name of the host function being called
 uint32_t host_make_stub(const char* name, HleFn fn); // fake guest address that runs a host function

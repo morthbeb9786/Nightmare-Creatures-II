@@ -1,4 +1,5 @@
 #include <atomic>
+#include <filesystem>
 #include <algorithm>
 #include "movie.h"
 #include "display.h"
@@ -6,8 +7,6 @@
 #include "menu.h"
 #include "pad.h"
 #include "vmu.h"
-extern volatile int g_shotlog;
-extern volatile int g_shot_n;
 #include <chrono>
 #include <thread>
 #include <mutex>
@@ -69,12 +68,18 @@ static uint32_t make_vtbl(Iface* i) {
 }
 
 // create an object of the named interface; returns its guest address
+// A surface can have several COM objects (the game asks for the texture interface of a surface and so on) that share one Surf: count them,
+// and let the surface give its memory back when the last one is released (see surf_unref).
+static std::map<const void*, int> g_surf_users;
+static bool is_surf_iface(const std::string& n) { return n.compare(0, 18, "IDirectDrawSurface") == 0 || n.compare(0, 16, "IDirect3DTexture") == 0; }
+static void surf_unref(void* data);
 static uint32_t com_new(const char* iface, void* data = nullptr) {
     Iface* i = iface_by_name(iface);
     if (!i) { fprintf(stderr, "internal: no interface %s\n", iface); exit(1); }
     uint32_t o = gmalloc(16); memset(G + o, 0, 16);
     wr32(o, make_vtbl(i));
     g_objs[o] = Obj{ i, 1, data };
+    if (data && is_surf_iface(i->name)) g_surf_users[data]++;
     return o;
 }
 
@@ -92,7 +97,6 @@ static void unk_qi(Cpu& c) {
         wr32(out, 0); RET(0x80004002u); return;
     }
     uint32_t o = com_new(i->name.c_str(), g_objs.count(ARG(0)) ? g_objs[ARG(0)].data : nullptr);
-    if (g_trace) fprintf(stderr, "[com] QueryInterface(%s) -> %s object %08x\n", g_objs.count(ARG(0)) ? g_objs[ARG(0)].iface->name.c_str() : "?", i->name.c_str(), o);
     wr32(out, o); RET(0);
 }
 static void unk_addref(Cpu& c) { auto it = g_objs.find(ARG(0)); RET(it == g_objs.end() ? 1 : ++it->second.refs); }
@@ -100,7 +104,11 @@ static void unk_release(Cpu& c) {
     auto it = g_objs.find(ARG(0));
     if (it == g_objs.end()) { RET(0); return; }
     int r = --it->second.refs;
-    if (r <= 0) { gfree(ARG(0)); g_objs.erase(it); r = 0; }
+    if (r <= 0) {
+        void* sd = (it->second.data && is_surf_iface(it->second.iface->name)) ? it->second.data : nullptr;
+        gfree(ARG(0)); g_objs.erase(it); r = 0;
+        if (sd) surf_unref(sd);
+    }
     RET(r);
 }
 
@@ -133,6 +141,7 @@ struct Surf {
     Surf* back = nullptr;             // for a flipping primary surface
     bool primary = false;
     Surf* z = nullptr;                // attached depth buffer
+    bool freed = false;               // the texture memory was given back (the Surf itself stays, so a stale pointer never points at another surface)
 };
 static uint32_t g_mode_w = 640, g_mode_h = 480, g_mode_bpp = 16;
 static Surf* g_primary = nullptr;
@@ -154,8 +163,25 @@ static Surf* make_surface(uint32_t w, uint32_t h, const uint32_t* pf, uint32_t c
     // on Windows that overwrote whatever lay behind it in the heap (the load-game data among it). Give it a large, clean block.
     const bool fourcc = pf[3] == 0 && pf[2] != 0 && !(caps & 0x200);
     const uint32_t bytes = fourcc ? (8u << 20) : s->pitch * h;      // the game's clear writes about 4.7 MB into it; 8 MB leaves room
-    s->mem = gmalloc(bytes); memset(G + s->mem, 0, bytes);
+    s->mem = gmalloc(bytes);
+    if (!s->mem) fprintf(stderr, "[dd] OUT OF GUEST MEMORY for a %ux%u surface (%u bytes): the game will crash next\n", w, h, bytes);
+    else memset(G + s->mem, 0, bytes);
     return s;
+}
+void gpu_forget_texture(const void* key);                                 // gpu.cpp: drop the graphics card copy of a texture
+// The last COM object of a surface was released. A plain texture gives its memory back (to the guest heap and to the graphics card):
+// without this every level load kept its textures for good and the heap (256 MB) ran out after about ten loads (the idle demo, or many retries).
+static void surf_unref(void* data) {
+    auto it = g_surf_users.find(data); if (it == g_surf_users.end()) return;
+    if (--it->second > 0) return;
+    g_surf_users.erase(it);
+    Surf* s = (Surf*)data;
+    if (!s || s->freed || !s->mem || s->primary || s->back || s->z || s == g_primary || !(s->caps & 0x1000)) return;   // only plain textures: the screen, its buffers and the depth buffer stay
+    static int nfreed = 0; static uint64_t bytes = 0; bytes += s->pitch * s->h;
+    if (nfreed < 5 || nfreed % 100 == 0) fprintf(stderr, "[dd] texture %ux%u released: memory returned (%d textures, about %u MB so far; guest heap in use up to %u MB)\n", s->w, s->h, nfreed + 1, (unsigned)(bytes >> 20), (unsigned)((guest_heap_top() - GUEST_HEAP_BASE) >> 20));
+    nfreed++;
+    gpu_forget_texture(s);
+    gfree(s->mem); s->mem = 0; s->freed = true;
 }
 static void dd4_GetCaps(Cpu& c) {
     for (uint32_t k = 0; k < 2; k++) {
@@ -258,12 +284,6 @@ static void sf_Blt_impl(Cpu& c) {
             RET(0); return;
         }
     }
-    if (src && getenv("NMCII_BLTLOG")) {
-        uint64_t sum = 0; unsigned nz = 0; for (uint32_t i = 0; i < src->pitch * src->h; i += 2) { uint16_t v = rd16(src->mem + i); sum += v; nz += v != 0 && v != 0xffff; }
-        fprintf(stderr, "[blt] dst %ux%u(%u) src %ux%u(%u) mem=%x caps=%x srect=%d,%d,%d,%d drect=%u,%u,%u,%u nonzero-nonwhite=%u first=%04x\n", dst->w, dst->h, dst->bpp, src->w, src->h, src->bpp, src->mem, src->caps,
-            srect ? (int)rd32(srect) : -1, srect ? (int)rd32(srect + 4) : -1, srect ? (int)rd32(srect + 8) : -1, srect ? (int)rd32(srect + 12) : -1, dl, dt, dr, db, nz, rd16(src->mem));
-    }
-    if (src && getenv("NMCII_BLTDUMP")) { static int n = 0; if (++n == atoi(getenv("NMCII_BLTDUMP"))) { FILE* f = fopen("/tmp/blt.ppm", "wb"); fprintf(f, "P6\n512 512\n255\n"); for (int y = 0; y < 512; y++) for (int x = 0; x < 512; x++) { uint16_t v = rd16(src->mem + y * src->pitch + x * 2); fputc((v >> 11) << 3, f); fputc(((v >> 5) & 63) << 2, f); fputc((v & 31) << 3, f); } fclose(f); f = fopen("/tmp/blt.raw", "wb"); fwrite(G + src->mem, 1, src->pitch * src->h, f); fclose(f); } }
     if (src && gpu_dst) {                                  // a surface copied onto the back buffer: draw it as a rectangle
         uint32_t sl = 0, st = 0, sr = src->w, sb = src->h; if (srect) { sl = rd32(srect); st = rd32(srect + 4); sr = rd32(srect + 8); sb = rd32(srect + 12); }
         gpu_draw_rect(src, nullptr, 0, 0, 0, (float)sl, (float)st, (float)sr, (float)sb, (float)dl, (float)dt, (float)dr, (float)db);
@@ -290,30 +310,10 @@ static void sf_BltFast(Cpu& c) {
     RET(0);
 }
 static void sf_GetCaps(Cpu& c) { Surf* s = surf_of(ARG(0)); if (ARG(1)) { memset(G + ARG(1), 0, 16); wr32(ARG(1), s ? s->caps : 0); } RET(0); }
-// ---- debug tools: F9 = save a snapshot of the game's memory, watch.txt = log every write into one address range ----
+// The translated code still links against these (the memory-watch tool itself is gone): the range is always empty.
 uint32_t g_wlo = 0, g_wlen = 0;
-static bool g_findmode = false;
-void watch_hit(uint32_t a, uint32_t v, int size) {
-    static int n = 0; if (n >= 20000) return;
-    static uint32_t last[256]; static bool seen[256];
-    if (size == 4 && ((a - g_wlo) >> 2) < 256) { unsigned i = (a - g_wlo) >> 2; if (seen[i] && last[i] == v) return; seen[i] = true; last[i] = v; }   // only log changes
-    if (g_findmode && v == 0) return;   // the player record is cleared and rewritten every frame; only the real values matter
-    n++;
-    float f; memcpy(&f, &v, 4);
-    fprintf(stderr, "[watch] flip %llu addr %08x <- %08x (%g) size %d  calls (newest first):", (unsigned long long)g_flips, a, v, f, size);
-    for (int i = 0; i < 8; i++) fprintf(stderr, " %x", t_ring[(t_ringn - 1 - i) & 255]);
-    if (g_findmode && a == g_wlo) {   // who called whom: code addresses found on the guest stack (return addresses, newest frame first)
-        uint32_t sp = guest_sp(); fprintf(stderr, "  stack:");
-        if (sp >= 0x300000 && sp < 0x500000) for (uint32_t k = 0, shown = 0; k < 160 && shown < 28; k++) { uint32_t w = rd32(sp + 4 * k); if (w >= 0x10000 && w < 0x390000 && !(w & 1)) { fprintf(stderr, " %x", w); shown++; } }
-    }
-    fprintf(stderr, "\n");
-}
-static void load_watch() {
-    FILE* f = fopen("watch.txt", "r"); g_wlen = 0; if (!f) { fprintf(stderr, "[watch] no watch.txt\n"); return; }
-    char line[200];
-    while (fgets(line, sizeof line, f)) { if (line[0] == '#' || line[0] == ';') continue; unsigned lo, len; if (sscanf(line, " %x %x", &lo, &len) == 2 && len) { g_wlo = lo; g_wlen = len; fprintf(stderr, "[watch] watching %08x, %x bytes\n", lo, len); break; } }
-    fclose(f);
-}
+void watch_hit(uint32_t, uint32_t, int) {}
+// Development only: with NMCII_HANGSNAP=1 the freeze watchdog (below) saves a snapshot of the game's memory. It holds game data: never share it.
 static void guest_snapshot() {
     static int n = 0; ++n; char name[64]; snprintf(name, sizeof name, "snapshots/snap_%03d.bin", n);
     FILE* f = fopen(name, "wb"); if (!f) { system("mkdir snapshots 2>nul"); f = fopen(name, "wb"); }
@@ -324,81 +324,92 @@ static void guest_snapshot() {
     fwrite(G + reg[0], 1, reg[1], f); fwrite(G + reg[2], 1, reg[3], f); fclose(f);
     fprintf(stderr, "[snap] saved %s at flip %llu (%u MB)\n", name, (unsigned long long)g_flips, (reg[1] + reg[3]) >> 20);
 }
-// Polls the watched range once per frame: logs every change, whatever wrote it (this also catches writes the store hooks cannot see)
-static void watch_poll() {
-    if (!g_wlen || g_findmode) return;
-    static uint8_t prev[1024]; static bool have = false; static int lines = 0;
-    uint32_t len = g_wlen > 1024 ? 1024 : g_wlen;
-    if (!have) { memcpy(prev, G + g_wlo, len); have = true; return; }
-    if (memcmp(prev, G + g_wlo, len) == 0) return;
-    if (lines++ >= 20000) return;
-    fprintf(stderr, "[poll] flip %llu:", (unsigned long long)g_flips);
-    for (uint32_t i = 0; i + 4 <= len; i += 4) { uint32_t a, b; memcpy(&a, prev + i, 4); memcpy(&b, G + g_wlo + i, 4); if (a != b) { float f, o; memcpy(&f, &b, 4); memcpy(&o, &a, 4); fprintf(stderr, " %x:%g>%g", g_wlo + i, o, f); } }
-    fprintf(stderr, "\n");
-    memcpy(prev, G + g_wlo, len);
-}
-// F8 toggles a "trace": while on, every frame's changes to the game's globals and heap are appended to logs\trace.bin
-static FILE* g_mtrace = nullptr;
-static uint32_t g_thi = 0x3F0000;   // end of the traced range: the committed part of the program image (Windows leaves a gap before the stack)
-static std::vector<uint8_t> g_hprev;   // previous copy of the guest heap, [GUEST_HEAP_BASE, heap top)
-static std::vector<uint8_t> g_iprev;   // previous copy of the program image
-static void trace_frame() {
-    if (!g_mtrace) return;
-    fprof_frame(g_flips);
-    const uint32_t lo = 0x10000, hi = g_thi;
-    static std::vector<uint32_t> out; out.clear();
-    const uint32_t* a = (const uint32_t*)(G + lo); uint32_t* p = (uint32_t*)g_iprev.data(); uint32_t n = (hi - lo) / 4;
-    for (uint32_t i = 0; i < n; i++) if (a[i] != p[i]) { out.push_back(lo + i * 4); out.push_back(a[i]); p[i] = a[i]; }
-    // the heap, in 4 KB blocks (a block is only looked at word by word when it changed)
-    uint32_t htop = guest_heap_top(); if (htop > GUEST_HEAP_MAX) htop = GUEST_HEAP_MAX;
-    if (htop - GUEST_HEAP_BASE > g_hprev.size()) g_hprev.resize(htop - GUEST_HEAP_BASE, 0);
-    for (uint32_t off = 0; off < htop - GUEST_HEAP_BASE; off += 4096) {
-        uint32_t len = htop - GUEST_HEAP_BASE - off; if (len > 4096) len = 4096;
-        if (memcmp(G + GUEST_HEAP_BASE + off, g_hprev.data() + off, len) == 0) continue;
-        const uint32_t* ha = (const uint32_t*)(G + GUEST_HEAP_BASE + off); uint32_t* hp = (uint32_t*)(g_hprev.data() + off);
-        for (uint32_t i = 0; i < len / 4; i++) if (ha[i] != hp[i]) { out.push_back(GUEST_HEAP_BASE + off + i * 4); out.push_back(ha[i]); hp[i] = ha[i]; }
+// What the game's own rumble code does (read from the generated code): 0x1017b8 (byte) is the game's rumble switch (its option); its setter does nothing while that is 0,
+// or while bit 6 of the flag word at 0x101714 is set, and otherwise puts a countdown into 0x1017b4 (+player). Our extras below follow the same switch.
+// Combat rumble. The game itself only buzzes when the player is knocked down, so we add our own short pulses from what the player object does
+// (found by replaying an F8 trace): the object is at the pointer in the global 0x130d1c; +0x154 low half = health; +0x158 = the current action
+// (byte 1 = kind: 0x0a attack, 0x0e hurt/knocked down, 0x13/0x14 special; byte 0 = which one). The game's own rumble option and its "off" flag still apply.
+static void combat_rumble() {
+    static uint32_t pp = 0, php = 0, pst = 0;
+    static std::chrono::steady_clock::time_point combat_until{}, item_wait{}; static bool amb_on = false; static uint32_t amb_lo = 0, amb_hi = 0; static int item_state = 0;   // item_state: 0 none, 1 item used (waiting for its timer to start), 2 timer running
+    uint32_t p = rd32(0x130d1c);
+    if (p < GUEST_HEAP_BASE || p > GUEST_HEAP_MAX - 0x400 || (p & 3)) { pp = 0; if (amb_on) { amb_on = false; amb_lo = amb_hi = 0; pad_ambient(0, 0); } item_state = 0; return; }
+    uint32_t hp = rd32(p + 0x154) & 0xffff, st = rd32(p + 0x158);
+    if (p != pp) { pp = p; php = hp; pst = st; return; }   // a new player object (new level): just learn its values
+    bool allowed = G[0x1017b8] != 0 && (rd32(0x101714) & 0x40) == 0 && G[0x1017b4] == 0 && G[0x1017b5] == 0;   // the game's option is On, not in its "no rumble" state, and the game is not rumbling itself
+    uint32_t kind = (st >> 8) & 0xff, code = st & 0xff; bool fresh = st != pst;
+    static const int pct = 150;   // pulse strength in percent (100 = the native34/35 values)
+    static const int amb = 100;   // strength of the steady rumble in percent
+    bool what = false; uint16_t lo = 0, hi = 0; uint32_t ms = 0; bool landing = false;
+    // Falling: action kind 0x15 (0x1543) is the fall, kind 0x16 (0x1644) is the landing. Height is +0xd0.
+    static int32_t air_y = 0; static uint64_t air_flip = 0; static bool air_ok = false;
+    if (fresh && kind == 0x15 && ((pst >> 8) & 0xff) != 0x15) { air_y = (int32_t)rd32(p + 0xd0); air_flip = g_flips; air_ok = true; }
+    if (hp < php && php - hp <= 0x40) {                                              // the player lost health: a hit
+        uint32_t d = php - hp; if (d > 20) d = 20; what = true;
+        lo = (uint16_t)(0x7000 + d * 0x600); hi = 0x7000; ms = 220;
+    } else if (fresh && kind == 0x0a && (code == 0x20 || code == 0x24 || code == 0x25)) {    // a punch / swing of the attack chain
+        what = true; lo = code == 0x20 ? 0x2800 : 0x4000; hi = code == 0x20 ? 0x4800 : 0x6000; ms = code == 0x20 ? 100 : 130;
+    } else if (fresh && kind == 0x1a) {                                              // an item is used (the gas mask is action 0x1a51)
+        what = true; lo = 0xa000; hi = 0x8000; ms = 350; item_state = 1; item_wait = std::chrono::steady_clock::now() + std::chrono::milliseconds(2500);
+    } else if (fresh && (kind == 0x13 || kind == 0x14)) {                           // the special move
+        what = true; lo = 0x9000; hi = 0x9000; ms = 350;
+    } else if (fresh && kind == 0x16) {                                              // landing after a fall: harder the further he fell
+        int32_t drop = air_ok && g_flips - air_flip < 900 ? air_y - (int32_t)rd32(p + 0xd0) : 0; uint64_t fl = air_ok ? g_flips - air_flip : 0; air_ok = false;
+        float t = drop > 0 ? std::min(1.0f, drop / 2400.0f) : std::min(1.0f, fl / 30.0f);   // 0..1 (no height known: the time spent in the air)
+        t = std::max(t, 0.2f); landing = true; what = true;
+        lo = (uint16_t)(0x6000 + t * 0x9fff); hi = (uint16_t)(0x5000 + t * 0x8fff); ms = (uint32_t)(200 + t * 300);
     }
-    uint32_t hd[2] = { (uint32_t)g_flips, (uint32_t)(out.size() / 2) };
-    static uint64_t bytes = 0; if (bytes > (300ull << 20)) return;
-    fwrite(hd, 4, 2, g_mtrace); if (!out.empty()) fwrite(out.data(), 4, out.size(), g_mtrace); bytes += 8 + out.size() * 4;
-}
-static void trace_toggle() {
-    if (g_mtrace) { fclose(g_mtrace); g_mtrace = nullptr; fprof_stop(); fprintf(stderr, "[trace] stopped at flip %llu\n", (unsigned long long)g_flips); return; }
-    g_thi = guest_committed_end(0x10000, 0x3F0000);
-    fprintf(stderr, "[trace] range 00010000..%08x\n", g_thi);
-    g_mtrace = fopen("logs/trace.bin", "wb"); if (!g_mtrace) { fprintf(stderr, "[trace] cannot write logs/trace.bin\n"); return; }
-    uint32_t hd[2] = { 0x45525443u, g_thi }; fwrite(hd, 4, 2, g_mtrace);
-    fwrite(G + 0x10000, 1, g_thi - 0x10000, g_mtrace);   // full starting image so changes can be replayed
-    { uint32_t htop = guest_heap_top(); if (htop > GUEST_HEAP_MAX) htop = GUEST_HEAP_MAX; uint32_t hl = htop - GUEST_HEAP_BASE; fwrite(&hl, 4, 1, g_mtrace); fwrite(G + GUEST_HEAP_BASE, 1, hl, g_mtrace); g_hprev.assign(G + GUEST_HEAP_BASE, G + htop); }
-    g_iprev.assign(G + 0x10000, G + g_thi);
-    fprintf(stderr, "[trace] started at flip %llu (writing logs/trace.bin; press F8 again to stop)\n", (unsigned long long)g_flips);
-    fprof_start();
-}
-// F7 = find the player: scans the heap for the player's position record (x, y, z, then 1.0 and 0.75) and watches those 12 bytes,
-// so the log shows which game functions move the player (and which one pulls him back)
-static void find_player() {
-    uint32_t top = guest_heap_top(); if (top > GUEST_HEAP_MAX) top = GUEST_HEAP_MAX;
-    const uint32_t* h = (const uint32_t*)(G + GUEST_HEAP_BASE); uint32_t n = (top - GUEST_HEAP_BASE) / 4;
-    const uint32_t one = 0x3f800000u, q = 0x3f400000u; int found = 0; uint32_t first = 0;
-    for (uint32_t i = 0; i + 5 < n; i++) {
-        if (h[i + 3] != one || h[i + 4] != q) continue;
-        float v[3]; memcpy(v, &h[i], 12);
-        bool ok = true; int nz = 0; for (int k = 0; k < 3; k++) { if (!(v[k] > -500.f && v[k] < 500.f)) ok = false; if (v[k] != 0.f) nz++; }
-        if (!ok || nz < 2) continue;
-        uint32_t ad = GUEST_HEAP_BASE + i * 4; if (found < 12) fprintf(stderr, "[find] candidate %08x: x=%g y=%g z=%g\n", ad, v[0], v[1], v[2]);
-        if (!found) first = ad; found++;
+    if (what && allowed) {
+        lo = (uint16_t)std::min<uint32_t>(0xffff, (uint32_t)lo * pct / 100); hi = (uint16_t)std::min<uint32_t>(0xffff, (uint32_t)hi * pct / 100);
+        pad_pulse(lo, hi, ms); if (!landing) combat_until = std::chrono::steady_clock::now() + std::chrono::milliseconds(3000);   // any fight action keeps "combat" going for 3 s
     }
-    if (!found) { fprintf(stderr, "[find] no player record found (flip %llu)\n", (unsigned long long)g_flips); return; }
-    g_wlo = first; g_wlen = 12; g_findmode = true; fprintf(stderr, "[find] %d candidate(s); now watching %08x..+12 from flip %llu\n", found, first, (unsigned long long)g_flips);
+    php = hp; pst = st;
+    // The special move / finishing move (action kind 0x13/0x14, 7 seconds long for the fatality) keeps the steady combat rumble going for its whole length;
+    // a second after it ends the rumble stops (a new hit or swing starts it again). Safety limit: 30 s.
+    static bool in_sp = false; static uint64_t sp_flip = 0;
+    if (kind == 0x13 || kind == 0x14) {
+        if (!in_sp) { in_sp = true; sp_flip = g_flips; }
+        if (allowed && g_flips - sp_flip < 900) combat_until = std::chrono::steady_clock::now() + std::chrono::milliseconds(1000);
+    } else in_sp = false;
+    // The item's timer is the game's own counter at 0x1303d8: it rests at 0x660 and, once an item is used, counts up in steps of 0x20 until it is back at 0x660.
+    uint32_t itv = rd32(0x1303d8); auto now = std::chrono::steady_clock::now();
+    if (item_state == 1) { if (itv != 0x660 && itv != 0) item_state = 2; else if (now > item_wait) item_state = 0; }
+    else if (item_state == 2 && (itv >= 0x660 || itv == 0)) item_state = 0;
+    bool want_c = allowed && now < combat_until;                                          // low steady rumble while in combat
+    bool want_i = allowed && item_state != 0;                                             // a firmer steady rumble while an item is in effect
+    // Water: the player's flag word (+0xf8) has bit 0x2000000 set from the moment he goes in until he comes out.
+    bool want_w = allowed && (rd32(p + 0xf8) >> 24) == 0x02;                         // (top byte exactly 02: loading screens show junk such as ff00ffff)
+    bool want_cl = allowed && kind == 0x12;                                           // climbing (action 0x1238 for the whole climb)
+    uint32_t wl = 0, wh = 0;
+    if (want_cl) { wl = 0x3400u * amb / 100; wh = 0x1400u * amb / 100; }
+    if (want_w) { wl = std::max(wl, 0x2000u * amb / 100); wh = std::max(wh, 0x0800u * amb / 100); }
+    if (want_c) { wl = std::max(wl, 0x2400u * amb / 100); wh = std::max(wh, 0x0c00u * amb / 100); }
+    if (want_i) { wl = std::max(wl, 0x5000u * amb / 100); wh = std::max(wh, 0x2800u * amb / 100); }
+    wl = std::min<uint32_t>(0xffff, wl); wh = std::min<uint32_t>(0xffff, wh);
+    if (wl != amb_lo || wh != amb_hi) {
+        amb_lo = wl; amb_hi = wh; amb_on = (wl || wh);
+        pad_ambient((uint16_t)wl, (uint16_t)wh);
+    }
 }
-static void debug_keys() {
-    static bool loaded = false; if (!loaded) { loaded = true; load_watch(); }
-    { static const bool tt = getenv("NMCII_TRACETEST") != nullptr; if (tt && (g_flips == 600 || g_flips == 900)) trace_toggle(); }
-    { static long ta = -1, tb = -1; static bool init = false; if (!init) { init = true; const char* w = getenv("NMCII_TRACEWIN"); if (w) sscanf(w, "%ld-%ld", &ta, &tb); } if (ta >= 0 && ((long)g_flips == ta || (long)g_flips == tb)) trace_toggle(); }   // debugging: NMCII_TRACEWIN=a-b traces flips a..b
-    watch_poll(); trace_frame();
-    if (display_key_edge(9)) guest_snapshot();
-    if (display_key_edge(7)) find_player();
-    if (display_key_edge(8)) { fprintf(stderr, "[watch] F8: marker at flip %llu\n", (unsigned long long)g_flips); trace_toggle(); }
+// Doors, glass and other breakables. Two signatures of "an object just broke" in the game's own code, read from the traces of doors 2 and 3 and of the glass:
+//   A) f_00059b28 ("the player's blow hit a breakable": doors, beds, tables, crates), and
+//   B) f_00069bb0 + f_00065788 + f_0003326c all running in the same frame (the break/shatter effect: ran for the doors and for the glass, which A misses).
+// The runtime counts how often each game function ran (host.cpp). Called at the start of every flip.
+static uint32_t fc_delta(uint32_t addr, uint32_t* prev) {
+    uint32_t cur = fcount_get(addr), d = cur >= *prev ? cur - *prev : cur;
+    *prev = cur; return d;
+}
+static void door_watch() {
+    static uint32_t pa = 0, pb1 = 0, pb2 = 0, pb3 = 0; static bool have = false; static uint64_t last_flip = 0;
+    if (!g_fprof) fcount_enable();
+    uint32_t da = fc_delta(0x59b28, &pa), d1 = fc_delta(0x69bb0, &pb1), d2 = fc_delta(0x65788, &pb2), d3 = fc_delta(0x3326c, &pb3);
+    if (!have) { have = true; return; }
+    bool hit_a = da > 0, hit_b = d1 > 0 && d2 > 0 && d3 > 0;
+    if (!hit_a && !hit_b) return;
+    if (g_flips < last_flip + 6) return;                 // one pulse per break
+    last_flip = g_flips;
+    bool allowed = G[0x1017b8] != 0 && (rd32(0x101714) & 0x40) == 0;
+    if (allowed) pad_pulse(0xffff, 0xe000, 300);
 }
 void game_clock_flip(uint64_t flips, int every);
 void game_clock_shift(uint64_t us);
@@ -415,62 +426,18 @@ static void pause_for_menu() {
     movie_shift_time(d);
     audio_pause(false);
 }
-// ---- hitch log: a frame that takes longer than it should says what it was doing --------------------------------
-struct HSamp { uint32_t fn[8]; const char* host[8]; };
-static HSamp g_hs[4096]; static std::atomic<uint64_t> g_hs_n{0};
-static void hitch_sampler() {     // every millisecond: what is each guest thread doing right now (running guest function X, or inside host call Y)
-    for (;;) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(1));
-        HSamp& h = g_hs[g_hs_n.load(std::memory_order_relaxed) & 4095];
-        for (int i = 0; i < 8; i++) { ThreadInfo* t = thread_info_at(i); if (!t) { h.fn[i] = 0; h.host[i] = nullptr; continue; } if (t->inhost) { h.fn[i] = 0; h.host[i] = t->name; } else { h.fn[i] = t->fn; h.host[i] = nullptr; } }
-        g_hs_n.fetch_add(1, std::memory_order_release);
-    }
-}
 static void sf_Flip(Cpu& c) {
-    using hclk = std::chrono::steady_clock;
-    static auto h_last_end = hclk::now(); static const auto h_t0 = h_last_end; static uint64_t h_samp = 0; static unsigned h_ring = 0; static int h_lines = 0;
-    static const double h_limit = getenv("NMCII_HITCH_MS") ? atof(getenv("NMCII_HITCH_MS")) : 60.0;
-    const auto h_in = hclk::now(); auto h_pres = h_in; double h_gil_ms = 0; bool h_skip = false;
-    const uint64_t h_host_ns = t_host_ns, h_slow_ns = t_slow_ns, h_yield_ns = t_yield_ns; const char* const h_slow_name = t_slow_name; const uint32_t h_slow_pr = t_slow_pr;
-    Surf* s = surf_of(ARG(0)); g_flips++; g_mathflip = g_flips; debug_keys();
+    Surf* s = surf_of(ARG(0)); g_flips++; g_mathflip = g_flips; door_watch(); combat_rumble();
     { static const int every = getenv("NMCII_LOGIC_EVERY") ? atoi(getenv("NMCII_LOGIC_EVERY")) : display_cfg().logic_hz > 0 ? (display_cfg().fps_limit + display_cfg().logic_hz / 2) / display_cfg().logic_hz : 1; game_clock_flip(g_flips, movie_playing() ? 1 : every); }
     if (s && s->back) memcpy(G + s->mem, G + s->back->mem, s->pitch * s->h);
     if (s) {
         if (gpu_render_active()) display_present_gpu(); else
         display_present(G + s->mem, s->pitch, s->w, s->h);
-        h_pres = hclk::now();
-        if (menu_requested()) { h_skip = true; pause_for_menu(); }
-        if (getenv("NMCII_CARDWATCH")) { static uint32_t last[8]; uint32_t v[8] = { rd32(0x104068), rd32(0x117b70), rd32(0x117b68), rd32(0x11a58c), rd32(0x11a590), rd32(0x104064), rd32(0x11a59c + 76), rd32(0x11a59c + 80) };
-            if (memcmp(v, last, sizeof v)) { memcpy(last, v, sizeof v); fprintf(stderr, "[cardwatch] curcard=%08x sel=%08x btn=%08x ctrl0=%08x ctrl1=%08x %08x slot0=%08x slot1=%08x\n", v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7]); } }
+        if (menu_requested()) pause_for_menu();
         static auto next = std::chrono::steady_clock::now(); static bool nov = getenv("NMCII_NOVSYNC") != nullptr; static const int env_fps = getenv("NMCII_FPS") ? atoi(getenv("NMCII_FPS")) : 0; const bool mv = movie_playing(); const long frame_us = 1000000L / (env_fps ? env_fps : (mv ? display_cfg().fps_movie : display_cfg().fps_limit)); next += std::chrono::microseconds(nov ? 0 : frame_us);
         auto now = std::chrono::steady_clock::now(); if (next < now) next = now;
-        { auto ts = std::chrono::steady_clock::now(); g_gil.unlock(); std::this_thread::sleep_until(next); g_flip_waiting = true; const auto h_tl = hclk::now(); g_gil.lock(); g_flip_waiting = false; h_gil_ms = std::chrono::duration<double, std::milli>(hclk::now() - h_tl).count(); g_perf_sleep_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ts).count(); }
+        { auto ts = std::chrono::steady_clock::now(); g_gil.unlock(); std::this_thread::sleep_until(next); g_flip_waiting = true; g_gil.lock(); g_flip_waiting = false; g_perf_sleep_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ts).count(); }
     }
-    {   // hitch log
-        const auto h_end = hclk::now(); t_flip_done = true; t_yield_ns = 0;
-        const double work_ms = std::chrono::duration<double, std::milli>(h_in - h_last_end).count(), pres_ms = std::chrono::duration<double, std::milli>(h_pres - h_in).count();
-        const double total = work_ms + pres_ms + h_gil_ms;
-        static const bool h_off = getenv("NMCII_NOHITCH") != nullptr;
-        if (s && !h_off && !h_skip && g_flips > 120 && total > h_limit && h_lines < 400) {
-            h_lines++;
-            const uint64_t n_now = g_hs_n.load(std::memory_order_acquire); uint64_t span = n_now - h_samp; if (span > 4000) span = 4000;
-            fprintf(stderr, "[hitch] t=%.1fs flip=%llu: %.0f ms (game work %.0f, present %.0f, wait for the big lock %.0f); in host calls %.0f ms, slowest %s %.0f ms from %08x; gave the lock to other threads for %.0f ms; %u guest calls\n",
-                    std::chrono::duration<double>(h_in - h_t0).count(), (unsigned long long)g_flips, total, work_ms, pres_ms, h_gil_ms, h_host_ns / 1e6, h_slow_name ? h_slow_name : "-", h_slow_ns / 1e6, h_slow_pr, h_yield_ns / 1e6, t_ringn - h_ring);
-            for (int th = 0; th < 8; th++) {
-                std::map<uint64_t, int> hist; int any = 0;
-                for (uint64_t k = 0; k < span; k++) { const HSamp& h = g_hs[(n_now - 1 - k) & 4095]; uint64_t key = h.host[th] ? (0x8000000000000000ull | (uint64_t)(uintptr_t)h.host[th]) : h.fn[th]; if (key) { hist[key]++; any++; } }
-                if (!any) continue;
-                std::vector<std::pair<int, uint64_t>> top; for (auto& e : hist) top.push_back({ e.second, e.first }); std::sort(top.begin(), top.end(), [](const std::pair<int, uint64_t>& a, const std::pair<int, uint64_t>& b) { return a.first > b.first; });
-                fprintf(stderr, "[hitch]   thread %d (%llu samples):", th, (unsigned long long)span);
-                for (size_t i = 0; i < top.size() && i < 3; i++) { if (top[i].first < 3) break; if (top[i].second >> 63) fprintf(stderr, "  in %s x%d", (const char*)(uintptr_t)(top[i].second & 0x7fffffffffffffffull), top[i].first); else fprintf(stderr, "  guest %llx x%d", (unsigned long long)top[i].second, top[i].first); }
-                fprintf(stderr, "\n");
-            }
-            fflush(stderr);
-        }
-        h_last_end = h_end; h_samp = g_hs_n.load(std::memory_order_acquire); h_ring = t_ringn;
-    }
-    { static const bool fl = getenv("NMCII_FRAMELOG") != nullptr; if (fl && g_flips % 30 == 0) { fprintf(stderr, "[frame] px written %llu zfail %llu afail %llu\n", (unsigned long long)g_px_ok, (unsigned long long)g_px_z, (unsigned long long)g_px_a); g_px_ok = g_px_z = g_px_a = 0; fprintf(stderr, "[frame] flip %llu draws since last log %llu clears %llu\n", (unsigned long long)g_flips, (unsigned long long)(g_dbg_draws - g_dbg_last), (unsigned long long)g_dbg_clears); g_dbg_last = g_dbg_draws; g_dbg_clears = 0; } }
-    if (g_flips == 1 || g_flips % 600 == 0) fprintf(stderr, "[dd] Flip #%llu\n", (unsigned long long)g_flips);
     RET(0);
 }
 
@@ -665,7 +632,6 @@ static std::vector<SndBuf*> g_sndbufs;
 void os_signal_event(uint32_t h);                // os.cpp
 
 // ---- audio output: every playing buffer is mixed to 44.1 kHz stereo 16 bit and sent to the sound card through SDL2.dll (queue mode).
-// NMCII_WAVOUT=<file> also writes the raw mix to a file (sandbox testing; raw s16le stereo 44100).
 static const int OUT_RATE = 44100;
 #ifdef _WIN32
 extern "C" { __declspec(dllimport) void* __stdcall LoadLibraryA(const char*); __declspec(dllimport) void* __stdcall GetProcAddress(void*, const char*); }   // com.cpp does not include windows.h
@@ -682,7 +648,6 @@ static void audio_pause(bool on) {
 #endif
 }
 static void audio_out(const int16_t* s, int frames) {
-    if (const char* w = getenv("NMCII_WAVOUT")) { static FILE* f = fopen(w, "wb"); if (f) { fwrite(s, 4, frames, f); fflush(f); } }
 #ifdef _WIN32
     if (!g_sa.tried) {
         g_sa.tried = true;
@@ -726,7 +691,6 @@ static void adpcm_decode(SndBuf* b) {
 // add `frames` output frames of buffer b (read from byte position `start`) into acc (interleaved stereo float)
 static void snd_mix(SndBuf* b, double start, int frames, std::vector<float>& acc) {
     if (!b->mem || !b->size) return;
-    { static long only = getenv("NMCII_MIXONLY") ? atol(getenv("NMCII_MIXONLY")) : 0; if (only && (long)b->size != only) return; }
     if (b->tag == 0x20) {   // ADPCM: two samples per byte, mono
         if (b->pcm.empty()) return;
         double step = b->rate / OUT_RATE, p = start; size_t ns = b->pcm.size();
@@ -756,14 +720,21 @@ static void snd_mix(SndBuf* b, double start, int frames, std::vector<float>& acc
         for (size_t k = c0; k != c1 && n; k = (k + 1) % n) b->fresh[k] = 0;
     }
 }
-static double mus_ms() { static auto t0 = std::chrono::steady_clock::now(); return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(); }
-static std::atomic<uint64_t> g_mus_w{0}, g_mus_p{0};   // music stream: bytes the game has written / bytes the mixer has played (diagnostics)
+// ---- CD audio (native59): the game plays some of its sound (the bed scene, for one) as a CD audio track. os.cpp reads the track from the player's own disc
+// image and hands it over here; it is mixed with the other sounds. Nothing from the disc is stored or shipped.
+static struct CdStream { std::shared_ptr<std::vector<int16_t>> pcm; size_t pos = 0; bool playing = false, paused = false, loop = false; float gl = 1.f, gr = 1.f;
+                         std::chrono::steady_clock::time_point last; double carry = 0; } g_cd;
+void cd_audio_play(std::shared_ptr<std::vector<int16_t>> pcm, bool loop) { g_cd.pcm = pcm; g_cd.pos = 0; g_cd.loop = loop; g_cd.paused = false; g_cd.carry = 0; g_cd.last = std::chrono::steady_clock::now(); g_cd.playing = pcm && !pcm->empty(); }
+void cd_audio_stop() { g_cd.playing = false; g_cd.pcm.reset(); }
+void cd_audio_pause(bool p) { g_cd.paused = p; g_cd.last = std::chrono::steady_clock::now(); }
+void cd_audio_volume(float l, float r) { g_cd.gl = l; g_cd.gr = r; }
+bool cd_audio_is_playing() { return g_cd.playing; }
 static void snd_tick() {
     for (;;) {
         std::this_thread::sleep_for(std::chrono::milliseconds(4));
         std::lock_guard<FairLock> lk(g_gil);
         auto now = std::chrono::steady_clock::now();
-        if (g_audio_paused.load()) { for (SndBuf* b : g_sndbufs) b->last = now; continue; }
+        if (g_audio_paused.load()) { for (SndBuf* b : g_sndbufs) b->last = now; g_cd.last = now; continue; }
         static std::vector<float> acc; int maxn = 0; static std::vector<std::pair<SndBuf*, std::pair<double, int>>> todo; todo.clear();
         for (SndBuf* b : g_sndbufs) {
             if (!b->playing || !b->size) continue;
@@ -779,13 +750,23 @@ static void snd_tick() {
                 if (old == 0 && np > 0 && n.offset == 0) hit = true;
                 if (hit) os_signal_event(n.event);
             }
-            if (b->size == 65536) g_mus_p += (uint64_t)((wrapped ? np + b->size : np) - old);
             b->pos = np;
         }
         { static auto lastrep = std::chrono::steady_clock::now(); if (std::chrono::duration<double>(now - lastrep).count() > 5.0) { lastrep = now; for (SndBuf* b : g_sndbufs) if (b->stream && b->playing) fprintf(stderr, "[audio] stream buffer %u bytes: pos=%.0f locks=%u silent frames=%u\n", b->size, b->pos, b->locks, b->silent); } }
+        int cdn = 0;
+        if (g_cd.playing && !g_cd.paused && g_cd.pcm) { g_cd.carry += std::chrono::duration<double>(now - g_cd.last).count() * OUT_RATE; g_cd.last = now; cdn = (int)g_cd.carry; g_cd.carry -= cdn; if (cdn > OUT_RATE / 4) cdn = OUT_RATE / 4; if (cdn > maxn) maxn = cdn; }
+        else g_cd.last = now;
         if (maxn > 0) {
             acc.assign((size_t)maxn * 2, 0.f);
             for (auto& t : todo) snd_mix(t.first, t.second.first, t.second.second, acc);
+            if (cdn > 0) {
+                static const float cdgain = getenv("NMCII_CDGAIN") ? (float)atof(getenv("NMCII_CDGAIN")) : 0.8f;     // sound effect level
+                size_t nfr = g_cd.pcm->size() / 2; const int16_t* sp = g_cd.pcm->data();
+                for (int j = 0; j < cdn; j++) {
+                    if (g_cd.pos >= nfr) { if (g_cd.loop && nfr) g_cd.pos = 0; else { g_cd.playing = false; fprintf(stderr, "[cd] track finished\n"); break; } }
+                    acc[2 * j] += sp[2 * g_cd.pos] / 32768.f * g_cd.gl * cdgain; acc[2 * j + 1] += sp[2 * g_cd.pos + 1] / 32768.f * g_cd.gr * cdgain; g_cd.pos++;
+                }
+            }
             static std::vector<int16_t> o; o.resize((size_t)maxn * 2);
             for (size_t i = 0; i < o.size(); i++) { float v = acc[i]; { float a = v < 0 ? -v : v; if (a > 0.8f) { a = 0.8f + 0.2f * tanhf((a - 0.8f) / 0.2f); v = v < 0 ? -a : a; } } v = v > 1.f ? 1.f : (v < -1.f ? -1.f : v); o[i] = (int16_t)(v * 32767.f); }
             audio_out(o.data(), maxn);
@@ -800,26 +781,38 @@ static void watchdog() {
         std::this_thread::sleep_for(std::chrono::seconds(1));
         if (g_flips != last) { last = g_flips; stuck = 0; continue; }
         ++stuck;
-        if (stuck == 3 && g_cur_name && !strstr(g_cur_name, "Flip")) { static bool once = false; if (!once) { once = true; fprintf(stderr, "[watchdog] the game is spinning without presenting a frame: saving a snapshot of its memory\n"); guest_snapshot(); } }   // a hang inside the game's own code (not just a pause or the menu)
+        if (stuck == 3 && g_cur_name && !strstr(g_cur_name, "Flip")) { static bool once = false; if (!once) { once = true; fprintf(stderr, "[watchdog] the game is spinning without presenting a frame\n"); if (getenv("NMCII_HANGSNAP")) guest_snapshot(); } }   // a hang inside the game's own code (not just a pause or the menu)
         if (stuck == 3 || stuck % 15 == 0) {
             fprintf(stderr, "[watchdog] no frame for %d s at flip %llu, last host function: %s called from %08x, last guest function entered %08x\n", stuck, (unsigned long long)g_flips, g_cur_name ? g_cur_name : "?", g_last_pr, g_last_fn);
-            if (const char* dm = getenv("NMCII_DUMPMEM")) { unsigned a = 0, n = 0; char path[256] = {0}; if (sscanf(dm, "%x:%x:%255s", &a, &n, path) == 3) { FILE* f = fopen(path, "wb"); if (f) { fwrite(G + a, 1, n, f); fclose(f); fprintf(stderr, "[dump] wrote %u bytes from %08x to %s\n", n, a, path); } } }
-            if (const char* pk = getenv("NMCII_PEEK")) { std::string s = pk; size_t p = 0; while (p < s.size()) { size_t q = s.find(',', p); if (q == std::string::npos) q = s.size(); uint32_t a = (uint32_t)strtoul(s.substr(p, q - p).c_str(), nullptr, 16); p = q + 1;
-                fprintf(stderr, "[peek] %08x:", a); for (int i = 0; i < 32; i++) fprintf(stderr, " %08x", rd32(a + 4 * i)); fprintf(stderr, "\n"); } }
             for (ThreadInfo* t : g_threads) if (t->ring && t->id == 0) { fprintf(stderr, "[watchdog]   thread 0 recent calls:"); for (unsigned i = 0; i < 256; i++) fprintf(stderr, " %x", t->ring[(*t->ringn + i) & 255]); fprintf(stderr, "\n"); }
             for (ThreadInfo* t : g_threads) fprintf(stderr, "[watchdog]   thread %d: last host call %s from %08x, last guest function %08x, %llu host calls\n", t->id, t->name, t->pr, t->fn, (unsigned long long)t->calls);
             for (size_t i = 0; i < g_sndbufs.size(); i++) { SndBuf* b = g_sndbufs[i]; if (b->playing || !b->notes.empty()) fprintf(stderr, "[watchdog]   sound %zu: playing=%d looping=%d pos=%.0f size=%u notes=%zu\n", i, (int)b->playing, (int)b->looping, b->pos, b->size, b->notes.size()); }
         }
     }
 }
-static void ds_create(Cpu& c) { wr32(ARG(1), com_new("IDirectSound")); fprintf(stderr, "[sound] DirectSoundCreate\n"); RET(0); }
+// IDirectSound::GetCaps(this, DSCAPS*): the game asks what the sound hardware can do (how many voices it can mix, memory, sample rates) and its sound
+// manager keeps the answer. It used to get plain "OK" with the structure left untouched (all zeros: no hardware voices at all). Now it is filled in
+// like the Dreamcast's sound chip (64 hardware voices, 2 MB of sound memory). NMCII_DSCAPS=0 restores the old answer; NMCII_DSCAPS_VOICES=<n> changes the voice count.
+static void ds_GetCaps(Cpu& c) {
+    uint32_t p = ARG(1);
+    static int logged = 0;
+    if (!p) { RET(0); return; }
+    uint32_t size = rd32(p), voices = 64;
+    if (size < 20 || size > 0x60) { RET(0); return; }
+    uint32_t f[24] = { 0x60, 0x8 | 0x2 | 0x10 | 0x100 | 0x200 | 0x400 | 0x800, 100, 100000, 1,    // size, flags (stereo, 16 bit, continuous rate, secondary mono/stereo 8/16 bit), min/max rate, primary buffers
+                       voices, voices, voices, voices, voices, voices,                           // max and free hardware mixing buffers: all, static, streaming
+                       0, 0, 0, 0, 0, 0,                                                         // 3D buffers: none
+                       0x200000, 0x200000, 0x200000, 0, 0, 0, 0 };                               // sound memory: total, free, largest free; transfer rate; cpu overhead; reserved
+    for (uint32_t i = 1; i < size / 4 && i < 24; i++) wr32(p + 4 * i, f[i]);
+    RET(0);
+}
+static void ds_create(Cpu& c) { wr32(ARG(1), com_new("IDirectSound")); RET(0); }
 static void ds_CreateSoundBuffer(Cpu& c) {
     uint32_t d = ARG(1), size = rd32(d + 8), wf = rd32(d + 16);
     SndBuf* b = new SndBuf; b->size = size;
     if (size >= 4096) b->fresh.assign(size / 256 + 2, 0);
     if (size) { b->mem = gmalloc(size + 64); memset(G + b->mem, 0, size + 64); }   // 64 spare bytes: the game's clear loop needs at least 16 bytes per lock
     if (wf) { b->rate = (double)rd32(wf + 8); b->freq = rd32(wf + 4); b->ch = rd16(wf + 2); b->bits = rd16(wf + 14); b->tag = rd16(wf); if (b->tag == 0x20) b->rate = b->freq / 2.0; if (b->ch < 1 || b->ch > 2) b->ch = 2; if (b->bits != 8 && b->bits != 16) b->bits = 16; }
-    fprintf(stderr, "[sound] CreateSoundBuffer flags=%x bytes=%u rate=%.0f tag=%u ch=%d bits=%d hz=%u block=%u\n", rd32(d + 4), size, b->rate, wf ? (unsigned)rd16(wf) : 0u, b->ch, b->bits, b->freq, wf ? (unsigned)rd16(wf + 12) : 0u);
     g_sndbufs.push_back(b);
     wr32(ARG(2), com_new("IDirectSoundBuffer", b)); RET(0);
 }
@@ -831,13 +824,12 @@ static void dsb_Lock(Cpu& c) {
     b->locks++;
     if (!b->fresh.empty() && n) for (uint32_t k = off / 256; k <= (off + n - 1) / 256 && k < b->fresh.size(); k++) b->fresh[k] = 1;
     if (n && n < 16) n = 16;   // never hand back less than asked for: the stream filler loops until its bytes are written
-    { static int ll = 0; if (ll++ < 40) fprintf(stderr, "[sound] Lock off=%u asked=%u gave=%u of %u\n", ARG(1), ARG(2), n, b->size); }
     wr32(ARG(3), b->mem + off); wr32(STACKARG(0), n);
     if (STACKARG(1)) wr32(STACKARG(1), 0); if (STACKARG(2)) wr32(STACKARG(2), 0);
     RET(0);
 }
 static void dsb_GetCurrentPosition(Cpu& c) {
-    SndBuf* b = snd_of(c); if (b && b->size == 65536) { static int gn = 0; if (gn++ < 3000) fprintf(stderr, "[music] %.0fms flip %llu GetPos pos=%.0f\n", mus_ms(), (unsigned long long)g_flips, b->pos); } uint32_t p = b ? (uint32_t)b->pos : 0;
+    SndBuf* b = snd_of(c); uint32_t p = b ? (uint32_t)b->pos : 0;
     if (ARG(1)) wr32(ARG(1), p); if (ARG(2)) wr32(ARG(2), b && b->size ? (p + 1024) % b->size : 0); RET(0);
 }
 // the game copies the format out of the buffer and later divides by its fields (channels): zeros there made it divide by zero and never refill
@@ -860,37 +852,28 @@ static void dsb_GetCaps(Cpu& c) {   // DSBCAPS: size, flags, buffer bytes, unloc
 static void dsb_GetStatus(Cpu& c) { SndBuf* b = snd_of(c); wr32(ARG(1), b && b->playing ? (1 | (b->looping ? 4 : 0)) : 0); RET(0); }
 static void dsb_Play(Cpu& c) {
     SndBuf* b = snd_of(c); if (!b) { RET(0); return; }
-    static bool started = false; if (!started) { started = true; std::thread(snd_tick).detach(); std::thread(watchdog).detach(); if (!getenv("NMCII_NOHITCH")) std::thread(hitch_sampler).detach(); }
+    static bool started = false; if (!started) { started = true; std::thread(snd_tick).detach(); std::thread(watchdog).detach(); }
     if (b->tag == 0x20 && b->mem) adpcm_decode(b);
     bool loopf = (ARG(3) & 1) != 0;   // Play(res1,res2,flags): only flags matter (stack args are garbage)
     b->stream = false;   // silence-for-stale-chunks muted the music (the game fills it once); replay instead
     if (!loopf && b->pos >= b->size) b->pos = 0;   // a finished one-shot rewinds, as on real DirectSound
     b->playing = true; b->looping = loopf; b->last = std::chrono::steady_clock::now();
-    { static int pn = 0; if (pn++ < 400) fprintf(stderr, "[sound] Play size=%u tag=%u looping=%d flags=%x pos=%.0f\n", b->size, b->tag, (int)b->looping, ARG(3), b->pos); } RET(0);
+    RET(0);
 }
 // the game reads these back and divides by them, so they must report real values (zero made its sound code loop forever)
 static void dsb_GetFrequency(Cpu& c) { SndBuf* b = snd_of(c); if (ARG(1)) wr32(ARG(1), b ? b->freq : 44100); RET(0); }
 static void dsb_SetFrequency(Cpu& c) { SndBuf* b = snd_of(c); if (b && ARG(1) && b->freq) { double f = (ARG(1) == 0) ? 1.0 : (double)ARG(1) / b->freq; b->rate *= f; b->freq = ARG(1); } RET(0); }
 static void dsb_GetVolume(Cpu& c) { if (ARG(1)) wr32(ARG(1), 0); RET(0); }
 static void dsb_GetPan(Cpu& c) { if (ARG(1)) wr32(ARG(1), 0); RET(0); }
-static void dsb_Stop(Cpu& c) { SndBuf* b = snd_of(c); if (b) b->playing = false; static int n = 0; if (b && n++ < 200) fprintf(stderr, "[sound] Stop pr=%08x size=%u after %.0f ms pos=%.0f\n", c.pr, b->size, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - b->last).count(), b->pos); RET(0); }
-static void dsb_SetCurrentPosition(Cpu& c) { SndBuf* b = snd_of(c); if (b) b->pos = ARG(1); static int n = 0; if (b && n++ < 200) fprintf(stderr, "[sound] SetPos size=%u pos=%u\n", b->size, ARG(1)); RET(0); }
+static void dsb_Stop(Cpu& c) { SndBuf* b = snd_of(c); if (b) b->playing = false; RET(0); }
+static void dsb_SetCurrentPosition(Cpu& c) { SndBuf* b = snd_of(c); if (b) b->pos = ARG(1); RET(0); }
 
 static void snd_gain(SndBuf* b, int vol, int pan) {   // DirectSound: volume and pan in 1/100 dB
     double v = vol <= -10000 ? 0.0 : pow(10.0, vol / 2000.0), l = 1.0, r = 1.0;
     if (pan > 0) l = pan >= 10000 ? 0.0 : pow(10.0, -pan / 2000.0); else if (pan < 0) r = pan <= -10000 ? 0.0 : pow(10.0, pan / 2000.0);
     b->gl = (float)(v * l); b->gr = (float)(v * r);
 }
-static void dsb_Unlock(Cpu& c) {   // testing aid: NMCII_STREAMDUMP=<file> appends everything the game writes into streaming buffers
-    static FILE* f = getenv("NMCII_STREAMDUMP") ? fopen(getenv("NMCII_STREAMDUMP"), "wb") : nullptr;
-    SndBuf* b = snd_of(c);
-    static long dumped = 0; if (f && b && dumped < 24000000 && b->size >= 17664 && ARG(1) && ARG(2) && ARG(2) <= 65536) { uint32_t hdr[3] = { ARG(2), (uint32_t)(ARG(1) - b->mem), b->size }; fwrite(hdr, 4, 3, f); fwrite(G + ARG(1), 1, ARG(2), f); dumped += ARG(2); fflush(f); }
-    if (b && b->size == 65536 && ARG(1) && ARG(2)) {   // diagnostics: is the music buffer getting real audio?
-        if (ARG(2) > 16) g_mus_w += ARG(2);
-        static int un = 0; if (un++ < 3000) { int pk = 0; int16_t* s = (int16_t*)(G + ARG(1)); for (uint32_t i = 0; i < ARG(2) / 2; i++) pk = std::max(pk, (int)abs(s[i])); fprintf(stderr, "[music] %.0fms flip %llu Unlock off=%u n=%u peak=%d cursor=%.0f playing=%d pr=%08x\n", mus_ms(), (unsigned long long)g_flips, (uint32_t)(ARG(1) - b->mem), ARG(2), pk, b->pos, (int)b->playing, c.pr); }
-    }
-    RET(0);
-}
+static void dsb_Unlock(Cpu& c) { RET(0); }
 static void dsb_SetVolume(Cpu& c) { SndBuf* b = snd_of(c); if (b) { b->vol = (int)ARG(1); snd_gain(b, b->vol, b->pan); } RET(0); }
 static void dsb_SetPan(Cpu& c) { SndBuf* b = snd_of(c); if (b) { b->pan = (int)ARG(1); snd_gain(b, b->vol, b->pan); } RET(0); }
 static void ds_Duplicate(Cpu& c) {   // IDirectSound::DuplicateSoundBuffer(this, source, &out): a second buffer over the same samples
@@ -904,7 +887,7 @@ static void dsn_SetNotificationPositions(Cpu& c) {
     SndBuf* b = snd_of(c); if (!b) { RET(0); return; }
     b->notes.clear();
     for (uint32_t i = 0; i < ARG(1); i++) b->notes.push_back({ rd32(ARG(2) + 8 * i), rd32(ARG(2) + 8 * i + 4) });
-    fprintf(stderr, "[sound] %u notification positions\n", ARG(1)); RET(0);
+    RET(0);
 }
 static void unimpl_entry(Cpu& c) {
     fprintf(stderr, "\nUNIMPLEMENTED OS FUNCTION: %s (args %08x %08x %08x %08x)\n", g_cur_name, c.r[4], c.r[5], c.r[6], c.r[7]);
@@ -930,7 +913,16 @@ static const uint32_t MAPLE_GUID_TAG = 0x4d504c45;          // our device ids: {
 static void maple_enumerate(Cpu& c) {
     uint32_t fn = ARG(0), cb = ARG(1), ctx = ARG(2);
     fprintf(stderr, "[maple] enumerate function %x callback %08x\n", fn, cb);
-    if (fn != 2 || getenv("NMCII_NOCARD")) { RET(0); return; }   // only the storage function (memory cards) is reported
+    if (fn == 0x100) {       // the vibration function (Jump Pack / Vibration Pack / Puru Puru Pack): one pack, in the first controller
+        uint32_t inst = gmalloc(128); memset(G + inst, 0, 128);
+        wr32(inst, MAPLE_GUID_TAG); wr32(inst + 4, fn); wr32(inst + 8, 0u); wr32(inst + 12, 1);
+        wr32(inst + 16, fn); wr32(inst + 20, 0u); wr32(inst + 24, 1);
+        guest_call(c, cb, inst, ctx);
+        gfree(inst);
+        fprintf(stderr, "[maple] vibration pack reported in the first controller\n");
+        RET(0); return;
+    }
+    if (fn != 2 || getenv("NMCII_NOCARD")) { RET(0); return; }   // otherwise only the storage function (memory cards) is reported
     for (int port = 0; port < MAPLE_CARDS; port++) {
         uint32_t inst = gmalloc(128); memset(G + inst, 0, 128);
         wr32(inst, MAPLE_GUID_TAG); wr32(inst + 4, fn); wr32(inst + 8, (uint32_t)port); wr32(inst + 12, 1);
@@ -952,8 +944,9 @@ static void maple_create(Cpu& c) {
     uint32_t g = ARG(0), out = ARG(1);
     uint32_t tag = rd32(g), fn = rd32(g + 4), port = rd32(g + 8);
     fprintf(stderr, "[maple] MapleCreateDevice tag %08x function %x port %u\n", tag, fn, port);
-    if (tag != MAPLE_GUID_TAG || fn != 2 || port >= (uint32_t)MAPLE_CARDS) { if (out) wr32(out, 0); RET(0x80004005u); return; }
-    wr32(out, com_new("IMapleDevice", (void*)(uintptr_t)(port + 1))); RET(0);
+    if (tag != MAPLE_GUID_TAG || (fn != 2 && fn != 0x100) || port >= (uint32_t)MAPLE_CARDS) { if (out) wr32(out, 0); RET(0x80004005u); return; }
+    uintptr_t dev = port + 1; if (fn == 0x100) dev |= 0x10000;          // the vibration pack carries a marker so it is never mistaken for a card
+    wr32(out, com_new("IMapleDevice", (void*)dev)); RET(0);
 }
 // ---- the card API as the game uses it (worked out from the game's own calls; every call is logged as [maple]) ----------
 // IMapleFlash (the card):  slot 5 GetDeviceInfo(this, info*)      slot 6/7 EnumFiles(this, callback, ctx)
@@ -1045,14 +1038,36 @@ static void maple_file_slot(Cpu& c, int slot) {
         fprintf(stderr, "[maple] File::slot%d '%s' a1=%08x a2=%08x a3=%08x (not implemented)\n", slot, f->name, a1, a2, a3); RET(MAPLE_E_FAIL); return;
     }
 }
+// IMapleVibration (the Jump Pack / Vibration Pack / Puru Puru Pack): the game asks the pack device for iid bbdfef17-d1c9-11d2-984e-00c04f72c4d2.
+// We do not know its methods yet, so every call is accepted and logged with its arguments (and what they point to) for me to read.
+static bool maple_ptr_ok(uint32_t a) { return (a >= 0x10000 && a < 0x4fffe0) || (a >= GUEST_HEAP_BASE && a + 32 <= guest_heap_top()); }
+static void maple_vib_slot(Cpu& c, int slot) {
+    uint32_t th = ARG(0), a1 = ARG(1), a2 = ARG(2), a3 = ARG(3), sp = c.r[15];
+    if (slot == 8 && a1 == 1 && maple_ptr_ok(a2)) {          // SetCondition(1, command*, event): the game sends 4 bytes, {1, power, freq, inc}: power 0 = stop, anything else = start
+        uint32_t cmd = rd32(a2); bool on = ((cmd >> 8) & 0xff) != 0;
+        pad_rumble(on); RET(0); return;
+    }
+    fprintf(stderr, "[maple] vibration slot%d this=%08x a1=%08x a2=%08x a3=%08x  stack %08x %08x %08x  from %08x\n", slot, th, a1, a2, a3,
+            rd32(sp), rd32(sp + 4), rd32(sp + 8), c.pr);
+    uint32_t args[3] = { a1, a2, a3 };
+    for (int k = 0; k < 3; k++) {
+        if (!maple_ptr_ok(args[k])) continue;
+        fprintf(stderr, "[maple]   a%d points to:", k + 1);
+        for (int i = 0; i < 8; i++) fprintf(stderr, " %08x", rd32(args[k] + 4 * i));
+        fprintf(stderr, "\n");
+    }
+    RET(0);
+}
 #define MAPLE_SLOTS(N) \
     com_method("IMapleFlash::method" #N, [](Cpu& c) { maple_flash_slot(c, N); }); \
-    com_method("IMapleFile::method" #N, [](Cpu& c) { maple_file_slot(c, N); });
+    com_method("IMapleFile::method" #N, [](Cpu& c) { maple_file_slot(c, N); }); \
+    com_method("IMapleVibration::method" #N, [](Cpu& c) { maple_vib_slot(c, N); });
 static void maple_init() {
     define("IMapleDevice", 0x5e1a4a00, 0x0000, 0x4d41, "504c455f4445", { "QueryInterface", "AddRef", "Release" }, 3);
     define("IMapleFlash", 0x59c842a1, 0xc2b2, 0x11d1, "bb4d00c04fc324bc", { "QueryInterface", "AddRef", "Release" }, 16);
     define("IMapleFile", 0x5e1a4a01, 0x0000, 0x4d41, "504c455f4649", { "QueryInterface", "AddRef", "Release" }, 16);
-    for (const char* n : { "IMapleDevice", "IMapleFlash", "IMapleFile" }) {
+    define("IMapleVibration", 0xbbdfef17, 0xd1c9, 0x11d2, "984e00c04f72c4d2", { "QueryInterface", "AddRef", "Release" }, 16);
+    for (const char* n : { "IMapleDevice", "IMapleFlash", "IMapleFile", "IMapleVibration" }) {
         com_method((std::string(n) + "::QueryInterface").c_str(), unk_qi);
         com_method((std::string(n) + "::AddRef").c_str(), unk_addref);
         com_method((std::string(n) + "::Release").c_str(), unk_release);
@@ -1164,7 +1179,8 @@ void com_init() {
     hle_register("dinputx.dll!DirectInputCreateW", di_create);
     hle_register("dsound.dll!DirectSoundCreate", ds_create);
     com_method("IDirectSound::CreateSoundBuffer", ds_CreateSoundBuffer);
-    for (const char* n : { "GetCaps", "SetCooperativeLevel", "Compact", "GetSpeakerConfig", "SetSpeakerConfig", "Initialize" }) com_method((std::string("IDirectSound::") + n).c_str(), ok0);
+    com_method("IDirectSound::GetCaps", ds_GetCaps);
+    for (const char* n : { "SetCooperativeLevel", "Compact", "GetSpeakerConfig", "SetSpeakerConfig", "Initialize" }) com_method((std::string("IDirectSound::") + n).c_str(), ok0);
     com_method("IDirectSoundBuffer::Lock", dsb_Lock);
     com_method("IDirectSoundBuffer::GetCurrentPosition", dsb_GetCurrentPosition);
     com_method("IDirectSoundBuffer::GetStatus", dsb_GetStatus);

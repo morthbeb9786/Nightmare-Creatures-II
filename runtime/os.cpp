@@ -7,6 +7,7 @@
 #include <thread>
 #include <memory>
 #include <map>
+#include <set>
 #include <deque>
 #include <functional>
 #include <filesystem>
@@ -58,13 +59,11 @@ static void os_Sleep(Cpu& c) {
 static void os_CreateEventW(Cpu& c) {
     auto o = std::make_shared<Obj>(); o->kind = Obj::Event; o->manual = ARG(1) != 0; o->signaled = ARG(2) != 0;
     uint32_t h = new_handle(o);
-    if (getenv("NMCII_WAITLOG")) fprintf(stderr, "[evt] create h=%08x manual=%u init=%u from %08x\n", h, ARG(1), ARG(2), c.pr);
     RET(h);
 }
 static void os_EventModify(Cpu& c) {
     auto o = get_handle(ARG(0)); if (!o) { RET(0); return; }
     uint32_t f = ARG(1);                              // 1 pulse, 2 reset, 3 set
-    if (getenv("NMCII_WAITLOG")) { static int n = 0; if (n++ < 60) fprintf(stderr, "[evt] modify h=%08x f=%u from %08x\n", ARG(0), f, c.pr); }
     if (f == 2) o->signaled = false; else { o->signaled = true; g_cv.notify_all(); if (f == 1) { /* pulse: waiters are woken by notify; clear for manual */ if (!o->manual) {} } }
     RET(1);
 }
@@ -82,7 +81,6 @@ static void os_WaitForSingleObject(Cpu& c) {
     if (!o) { RET(0xffffffff); return; }
     if (ready(*o)) { take(*o); RET(0); return; }
     if (ms == 0) { RET(0x102); return; }
-    if (getenv("NMCII_WAITLOG")) { static int n = 0; if (n++ < 60) fprintf(stderr, "[evt] wait h=%08x ms=%u from %08x\n", ARG(0), ms, c.pr); }
     bool ok = true; BlockScope bs;
     if (ms == 0xffffffff) { g_cv.wait(g_gil, [&] { return ready(*o); }); }
     else ok = g_cv.wait_for(g_gil, std::chrono::milliseconds(ms), [&] { return ready(*o); });
@@ -150,6 +148,7 @@ static void thread_main(std::shared_ptr<Obj> o, uint32_t start, uint32_t param, 
     o->finished = true; g_cv.notify_all();
 }
 static std::map<uint32_t, std::function<void()>> g_pending;   // threads created suspended
+static std::set<uint32_t> g_cd_threads;     // handles of the game's CD worker thread (entry 0xb6d2c), see os_ResumeThread
 static void os_CreateThread(Cpu& c) {
     uint32_t start = ARG(2), param = ARG(3), flags = STACKARG(0), tidp = STACKARG(1);
     uint32_t ssz = ARG(1) ? ARG(1) : 0x40000; if (ssz < 0x10000) ssz = 0x10000;
@@ -157,6 +156,7 @@ static void os_CreateThread(Cpu& c) {
     auto o = std::make_shared<Obj>(); o->kind = Obj::Thread;
     uint32_t h = new_handle(o);
     if (tidp) wr32(tidp, h);
+    if (start == 0xb6d2c) g_cd_threads.insert(h);
     fprintf(stderr, "[os] CreateThread start=%08x param=%08x flags=%x -> handle %x\n", start, param, flags, h);
     // CREATE_SUSPENDED (4): start later from ResumeThread
     auto launch = [o, start, param, stack, ssz] { o->th = std::make_shared<std::thread>(thread_main, o, start, param, stack + ssz); o->th->detach(); };
@@ -172,7 +172,7 @@ static void yield_to(std::shared_ptr<Obj> o) {
 }
 static void os_ResumeThread(Cpu& c) {
     auto i = g_pending.find(ARG(0));
-    if (i != g_pending.end()) { auto f = i->second; auto self = get_handle(ARG(0)); g_pending.erase(i); f(); RET(1); if (self) yield_to(self); return; }
+    if (i != g_pending.end()) { auto f = i->second; auto self = get_handle(ARG(0)); g_pending.erase(i); f(); RET(1); if (self && !g_cd_threads.count(ARG(0))) yield_to(self); return; }
     auto o = get_handle(ARG(0));
     if (!o || o->kind != Obj::Thread) { RET(0xffffffff); return; }
     int prev = o->suspend; if (o->suspend > 0) o->suspend--;
@@ -181,7 +181,10 @@ static void os_ResumeThread(Cpu& c) {
     // wake-up arrives; remember it, so the worker's next self-suspend returns straight away (it then scans for new work again).
     if (prev == 0) o->wake_pending = true;
     g_cv.notify_all(); RET((uint32_t)prev);
-    if (prev > 0 && o->suspend == 0) yield_to(o);
+    // native57: the game\'s CD worker is resumed BEFORE the request that it will read is filled in (state 3 and the play data are written after the resume).
+    // On the console the resuming thread kept running until it blocked, so the worker found the request ready. Waiting for the worker here let it run first,
+    // find no request and loop forever without ever giving the main thread its turn (the game hung at the first CD command). So the resuming thread carries on.
+    if (prev > 0 && o->suspend == 0 && !g_cd_threads.count(ARG(0))) yield_to(o);
 }
 static void os_SuspendThread(Cpu& c) {
     auto o = get_handle(ARG(0));
@@ -242,47 +245,137 @@ static std::string map_path(const std::string& p) {
 }
 
 static std::string wstr_to_utf8(uint32_t a) { return wide_to_utf8(gwstr(a)); }
+static void cd_scan();
+void cd_audio_play(std::shared_ptr<std::vector<int16_t>> pcm, bool loop);
+void cd_audio_stop(); void cd_audio_pause(bool p); void cd_audio_volume(float l, float r); bool cd_audio_is_playing();
 static void os_CreateFileW(Cpu& c) {
     std::string name = wstr_to_utf8(ARG(0)); uint32_t access = ARG(1), disp = ARG(3);
     std::string p = map_path(name);
     fprintf(stderr, "[file] open %s -> %s\n", name.c_str(), p.empty() ? "(not found)" : p.c_str());
     if (name.find("MENU.LVL") != std::string::npos) g_mathlog_from = (long)g_mathflip + 120;   // debugging aid, see sh4rt.h
     { std::string u = name; for (auto& ch : u) ch = (char)toupper((unsigned char)ch); if (!p.empty() && u.size() > 4 && u.compare(u.size() - 4, 4, ".SFD") == 0) movie_note_open(p); }
+    {   // native55: the CD drive. The game opens \Device\CDROM0 for its CD-audio commands; with no drive it gave up on CD audio, so the bed-scene sound never started.
+        std::string u = name; for (auto& ch : u) ch = (char)toupper((unsigned char)ch);
+        static const bool fakecd = !getenv("NMCII_FAKECD") || atoi(getenv("NMCII_FAKECD")) != 0;
+        if (fakecd && u.find("\\DEVICE\\CDROM") != std::string::npos) {
+            cd_scan();
+            auto o = std::make_shared<Obj>(); o->kind = Obj::File; o->fp = nullptr; uint32_t h = new_handle(o);
+            fprintf(stderr, "[file] ... pretending the CD drive is there: handle %08x\n", h); RET(h); return;
+        }
+    }
     if (p.empty() || (access & 0x40000000)) { RET(0xffffffff); return; }     // read only for now
     FILE* fp = fopen(p.c_str(), "rb"); if (!fp) { RET(0xffffffff); return; }
     auto o = std::make_shared<Obj>(); o->kind = Obj::File; o->fp = fp; (void)disp;
     RET(new_handle(o));
 }
+// CD audio (native55): where the player's own disc image is, so the CD tracks can be read from it later. Nothing is copied from the disc.
+// Looked for in: NMCII_GDI (a .gdi file or the folder holding it), then launcher.ini ([launcher] GameFolder, written by the launcher) next to or above the program.
+struct CdTrack { int num = 0; long lba = 0; int type = 0; int sector = 0; std::string file; };
+static std::vector<CdTrack> g_cdtracks; static std::string g_cdfolder; static bool g_cdscanned = false;
+static std::string lower_s(std::string l) { for (auto& ch : l) ch = (char)tolower((unsigned char)ch); return l; }
+static std::string cd_find_gdi(const std::string& p, int depth = 0) {
+    namespace fs = std::filesystem; std::error_code ec;
+    if (p.empty() || depth > 2) return "";
+    std::string l = lower_s(p);
+    if (l.size() > 4 && l.compare(l.size() - 4, 4, ".gdi") == 0) return fs::is_regular_file(fs::path(p), ec) ? p : "";
+    if (!fs::is_directory(fs::path(p), ec)) return "";
+    std::vector<fs::path> subs;
+    for (fs::directory_iterator it(fs::path(p), ec), end; !ec && it != end; it.increment(ec)) {
+        if (it->is_directory(ec)) subs.push_back(it->path());
+        else { std::string n = lower_s(it->path().filename().string()); if (n.size() > 4 && n.compare(n.size() - 4, 4, ".gdi") == 0) return it->path().string(); }
+    }
+    for (auto& d : subs) { std::string r = cd_find_gdi(d.string(), depth + 1); if (!r.empty()) return r; }
+    return "";
+}
+static std::string ini_game_folder(const std::string& ini) {      // [launcher] GameFolder=...
+    FILE* f = fopen(ini.c_str(), "rb"); if (!f) return ""; char line[1024]; std::string out;
+    while (fgets(line, sizeof line, f)) { std::string t = line; while (!t.empty() && (t.back() == '\n' || t.back() == '\r')) t.pop_back(); if (lower_s(t).compare(0, 11, "gamefolder=") == 0) out = t.substr(11); }
+    fclose(f); return out;
+}
+static std::string cd_audio_dir() { const char* d = getenv("NMCII_DISC"); return d ? std::string(d) + "\\..\\cdaudio" : std::string("cdaudio"); }   // the player's own copy of the CD audio, made at install (next to the unpacked disc)
+static void cd_parse_gdi(const std::string& gdi, std::vector<CdTrack>& out) {
+    FILE* f = fopen(gdi.c_str(), "rb"); if (!f) return; char line[512]; int first = 1;
+    while (fgets(line, sizeof line, f)) {
+        if (first) { first = 0; continue; }
+        CdTrack t; char fn[400] = {}; long off = 0;
+        if (line[0] && sscanf(line, "%d %ld %d %d \"%399[^\"]\" %ld", &t.num, &t.lba, &t.type, &t.sector, fn, &off) >= 5) { t.file = fn; out.push_back(t); }
+    }
+    fclose(f);
+}
+static void cd_scan() {
+    if (g_cdscanned) return; g_cdscanned = true;
+    std::vector<std::string> cands; if (const char* e = getenv("NMCII_GDI")) cands.push_back(e);
+    for (std::string d : { std::string("."), std::string(".."), std::string("..\\..") }) { std::string g = ini_game_folder(d + "\\launcher.ini"); if (!g.empty()) cands.push_back(g); }
+    if (const char* dd = getenv("NMCII_DISC")) { std::string r = std::string(dd) + "\\..\\..\\ROM"; cands.push_back(r); }     // the developer layout: GAME\RAW\disc next to GAME\ROM
+    std::string gdi; for (auto& c : cands) { gdi = cd_find_gdi(c); if (!gdi.empty()) break; }
+    bool haveCopy = false; { FILE* t = fopen((cd_audio_dir() + "\\track04.raw").c_str(), "rb"); if (t) { haveCopy = true; fclose(t); } }
+    if (haveCopy) fprintf(stderr, "[cd] CD audio comes from %s (the copy made at install)\n", cd_audio_dir().c_str());
+    if (gdi.empty()) { if (!haveCopy) fprintf(stderr, "[cd] no CD audio found: no copy in %s and no disc image (set NMCII_GDI to the folder with your .gdi); CD audio will be silent\n", cd_audio_dir().c_str()); return; }
+    size_t sp = gdi.find_last_of("\\/"); g_cdfolder = gdi.substr(0, sp);
+    cd_parse_gdi(gdi, g_cdtracks);
+    int audio = 0; for (auto& t : g_cdtracks) if (t.type == 0) audio++;
+    fprintf(stderr, "[cd] disc image %s: %d tracks, %d audio\n", gdi.c_str(), (int)g_cdtracks.size(), audio);
+}
+// nmcii.exe --copy-cd-audio <.gdi or its folder> <output folder>: copies the disc's CD audio tracks (raw 44.1 kHz stereo) to <output folder>\trackNN.raw, on the player's own PC.
+int cd_copy_audio_cli(const char* gdiArg, const char* outDir) {
+    namespace fs = std::filesystem; std::error_code ec;
+    std::string gdi = cd_find_gdi(gdiArg); if (gdi.empty()) { fprintf(stderr, "No .gdi disc image found in %s\n", gdiArg); return 1; }
+    std::vector<CdTrack> tr; cd_parse_gdi(gdi, tr); fs::create_directories(fs::path(outDir), ec);
+    std::string folder = gdi.substr(0, gdi.find_last_of("\\/")); int n = 0, total = 0, bad = 0; for (auto& t : tr) if (t.type == 0) total++;
+    for (auto& t : tr) {
+        if (t.type != 0) continue; n++;
+        char nm[32]; snprintf(nm, sizeof nm, "track%02d.raw", t.num); fs::path src = fs::path(folder) / t.file, dst = fs::path(outDir) / nm;
+        uintmax_t sz = fs::file_size(src, ec); if (ec) { fprintf(stderr, "cannot read %s\n", src.string().c_str()); bad++; continue; }
+        if (fs::exists(dst, ec) && fs::file_size(dst, ec) == sz) { printf("Track %d of %d already there\n", n, total); continue; }
+        printf("Copying CD audio: track %d of %d ...\n", n, total); fflush(stdout);
+        fs::copy_file(src, dst, fs::copy_options::overwrite_existing, ec); if (ec) { fprintf(stderr, "cannot write %s\n", dst.string().c_str()); bad++; }
+    }
+    printf(bad ? "Done with %d problems.\n" : "Done: %d tracks copied or already there.\n", bad ? bad : total);
+    return bad ? 1 : 0;
+}
 // DeviceIoControl: the game asks the CD drive about the disc (control codes 0x2d4800, 0x25038 ...). There is no drive here,
 // so every request succeeds with no data; the output buffer is zeroed.
+extern uint64_t g_flips;
 static void os_DeviceIoControl(Cpu& c) {
     uint32_t code = ARG(1), outp = STACKARG(0), outsz = STACKARG(1), retp = STACKARG(2);
-    static int n = 0; if (n++ < 20) fprintf(stderr, "[ioctl] handle %08x code %08x in=%08x/%u out=%08x/%u\n", ARG(0), code, ARG(2), ARG(3), outp, outsz);
+    // native59: CD audio. 0x25020 = play (12 bytes: first track, last track, repeat), 0x2501c = stop, 0x2400c / 0x24010 = pause / resume, 0x24028 = volume.
+    {
+        uint32_t inp = ARG(2), inl = ARG(3);
+        if (code == 0x25020 && inp && inl >= 12) {
+            uint32_t a = rd32(inp), b = rd32(inp + 4), rep = rd32(inp + 8); cd_scan();
+            if (b < a || b > a + 16) b = a;
+            auto pcm = std::make_shared<std::vector<int16_t>>(); std::string names;
+            for (uint32_t t = a; t <= b; t++) {
+                char nm[32]; snprintf(nm, sizeof nm, "track%02u.raw", t); std::string path = cd_audio_dir() + "\\" + nm, label = std::string("cdaudio\\") + nm;
+                FILE* f = fopen(path.c_str(), "rb");
+                if (!f) for (auto& ct : g_cdtracks) if ((uint32_t)ct.num == t && ct.type == 0) { f = fopen((g_cdfolder + "\\" + ct.file).c_str(), "rb"); label = ct.file; break; }
+                if (!f) { fprintf(stderr, "[cd] track %u: not found\n", t); continue; }
+                fseek(f, 0, SEEK_END); long n = ftell(f); fseek(f, 0, SEEK_SET); size_t at = pcm->size(); pcm->resize(at + (size_t)(n / 2));
+                size_t got = fread(pcm->data() + at, 2, (size_t)(n / 2), f); pcm->resize(at + got); fclose(f); names += " [" + label + "]";
+            }
+            fprintf(stderr, "[cd] PLAY track %u to %u repeat %u at flip %llu: %.1f s%s\n", a, b, rep, (unsigned long long)g_flips, (double)pcm->size() / 2 / 44100.0, names.empty() ? " (track not found: silent)" : names.c_str());
+            cd_audio_play(pcm, rep != 0);
+        } else if (code == 0x2501c) { fprintf(stderr, "[cd] STOP at flip %llu\n", (unsigned long long)g_flips); cd_audio_stop(); }
+        else if (code == 0x2400c) { fprintf(stderr, "[cd] PAUSE at flip %llu\n", (unsigned long long)g_flips); cd_audio_pause(true); }
+        else if (code == 0x24010) { fprintf(stderr, "[cd] RESUME at flip %llu\n", (unsigned long long)g_flips); cd_audio_pause(false); }
+        else if (code == 0x24028 && inp && inl >= 2) cd_audio_volume(G[inp] / 255.f, G[inp + 1] / 255.f);
+    }
     if (outp && outsz && outsz < 0x100000) memset(G + outp, 0, outsz);
-    if (retp) wr32(retp, 0);
+    uint32_t retn = 0;
+    if (code == 0x24014 && outp && outsz >= 4) { G[outp] = 0xff; G[outp + 1] = 0xff; retn = 4; }    // get CD volume: full on both channels
+    if (retp) wr32(retp, retn);
     RET(1);
 }
 static void os_ReadFile(Cpu& c) {
-    auto o = get_handle(ARG(0)); if (!o || !o->fp) { RET(0); return; }
+    auto o = get_handle(ARG(0));
+    if (o && !o->fp && o->kind == Obj::File) { static int nr = 0; if (nr++ < 40) fprintf(stderr, "[cd] ReadFile on the pretend CD drive: handle %08x, %u bytes at flip %llu (refused)\n", ARG(0), ARG(2), (unsigned long long)g_flips); }
+    if (!o || !o->fp) { RET(0); return; }
     uint32_t n = ARG(2); std::vector<uint8_t> tmp(n);
     size_t got;
     if (uint32_t ov0 = STACKARG(0)) {        // the game passes the file offset in the OVERLAPPED structure (Offset, OffsetHigh)
         long long off = (long long)rd32(ov0 + 8) | ((long long)rd32(ov0 + 12) << 32);
-        if (!getenv("NMCII_IGNORE_OV_OFFSET")) { fseek(o->fp, (long)off, SEEK_SET); got = fread(tmp.data(), 1, n, o->fp); goto done; }
-    }
-    if (getenv("NMCII_PERTHREAD_POS")) {                  // experiment: every thread keeps its own read position per file
-        static std::map<std::pair<uint32_t, const void*>, long> pos;
-        auto key = std::make_pair(ARG(0), (const void*)&t_thread_tag);
-        if (!pos.count(key) && atoi(getenv("NMCII_PERTHREAD_POS")) == 2) {   // mode 2: a thread's first read starts where the latest read of the file ended
-            long start = 0; for (auto& kv : pos) if (kv.first.first == ARG(0)) start = std::max(start, kv.second);
-            pos[key] = start;
-        }
-        long& p = pos[key];
-        fseek(o->fp, p, SEEK_SET); got = fread(tmp.data(), 1, n, o->fp); p += (long)got;
+        fseek(o->fp, (long)off, SEEK_SET); got = fread(tmp.data(), 1, n, o->fp);
     } else got = fread(tmp.data(), 1, n, o->fp);
-    done:
-    if (getenv("NMCII_READLOG")) fprintf(stderr, "[read] thread %p h=%x want=%x got=%zx buf=%x first=%02x%02x%02x%02x %02x%02x%02x%02x\n", (void*)&t_thread_tag, ARG(0), n, got, ARG(1), got>0?tmp[0]:0, got>1?tmp[1]:0, got>2?tmp[2]:0, got>3?tmp[3]:0, got>4?tmp[4]:0, got>5?tmp[5]:0, got>6?tmp[6]:0, got>7?tmp[7]:0);
-    if (getenv("NMCII_READLOG") && STACKARG(0)) { uint32_t ov = STACKARG(0); fprintf(stderr, "[read]   overlapped=%x: %08x %08x %08x %08x %08x\n", ov, rd32(ov), rd32(ov + 4), rd32(ov + 8), rd32(ov + 12), rd32(ov + 16)); }
     memcpy(G + ARG(1), tmp.data(), got);
     if (ARG(3)) wr32(ARG(3), (uint32_t)got);
     if (uint32_t ov = STACKARG(0)) {                     // overlapped read: it completes at once
@@ -297,7 +390,6 @@ static void os_GetOverlappedResult(Cpu& c) {             // GetOverlappedResult(
 static void os_WriteFile(Cpu& c) { if (STACKARG(0)) wr32(STACKARG(0), ARG(2)); if (ARG(3)) wr32(ARG(3), ARG(2)); RET(1); }
 static void os_SetFilePointer(Cpu& c) {
     auto o = get_handle(ARG(0)); if (!o || !o->fp) { RET(0xffffffff); return; }
-    if (getenv("NMCII_READLOG")) fprintf(stderr, "[seek] thread %p h=%x offset=%d whence=%u\n", (void*)&t_thread_tag, ARG(0), (int32_t)ARG(1), ARG(3));
     int whence = ARG(3) == 0 ? SEEK_SET : ARG(3) == 1 ? SEEK_CUR : SEEK_END;
     fseek(o->fp, (int32_t)ARG(1), whence); RET((uint32_t)ftell(o->fp));
 }

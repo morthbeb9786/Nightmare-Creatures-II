@@ -1,6 +1,6 @@
 # NMCII: a static recompilation for Windows
 
-A static recompiler and native Windows runtime for Nightmare Creatures II on the Dreamcast. It translates the original SH-4 game code into C++ **on your own PC,
+A static recompiler and native Windows runtime for one specific Dreamcast game (see "Supported game" below). It translates the original SH-4 game code into C++ **on your own PC,
 from your own copy of the game**, and runs it with its own DirectDraw / Direct3D layer, DirectSound audio, movie playback and keyboard / controller input.
 
 **This repository contains no game data and no game artwork.** You need a legally obtained copy of the game as a disc image you own. The translated game code is created on your PC and is never part
@@ -14,15 +14,15 @@ Nightmare Creatures II, the Dreamcast version (a Windows CE game built with the 
 
 ## Status
 
-Movies, menus, sound, saving and loading all work, and level 1 plays. Expect bugs; reports with the contents of the `logs` folder are very welcome.
+Version **0.7.0**. Movies, menus, sound (including the CD audio tracks), controller rumble, saving and loading all work, and level 1 plays. Expect bugs; reports with the contents of the `logs` folder are very welcome.
 
 ## For players
 
 1. Unzip the download and run the launcher.
 2. Choose the folder that holds your game disc image, then press Install. The game is built for your PC.
-3. When it finishes there is a desktop shortcut. Everything is kept in one folder, `NMCII`: the game, `save`, `logs`, `screenshots`.
+3. When it finishes there is a desktop shortcut. Everything is kept in one folder, `NMCII`: the game, `save`, `logs`, `screenshots`. The install also copies the CD sound tracks from your own disc into `game\cdaudio` (about 230 MB) so the game can play them without the disc folder.
 
-In the game: **Esc** (or the **View** button on a controller) opens the menu: options (fullscreen, resolution, 30 or 60 fps, upscaling, anti-aliasing), return to game, exit.
+In the game: **Esc** (or the **View** button on a controller) opens the menu: options (fullscreen, resolution, 30 or 60 fps, upscaling, anti-aliasing, rumble), return to game, exit.
 **F11** fullscreen, **F12** screenshot. The game was made for 30 fps; 30 is the default because the original game logic misbehaves at 60 in a few places (for example the pool ledge in level 1).
 Controls are listed in `input.cfg`, and display settings are saved in `display.cfg`.
 
@@ -36,7 +36,7 @@ Needs: Rust, Visual Studio Build Tools (x64 Native Tools prompt), CMake, Ninja.
 
 ## Version History
 
-Nightmare Creatures II, a Dreamcast game on Windows CE and the Dragon SDK, now runs as a native Windows program built from your own copy of the disc. The game is translated to C++ on your PC,
+**Release 0.7.0.** Nightmare Creatures II, a Dreamcast game on Windows CE and the Dragon SDK, now runs as a native Windows program built from your own copy of the disc. The game is translated to C++ on your PC,
 and nothing from the game is in this project. Movies, menus, sound and level 1 all play, and saving and loading work.
 
 1. **n1: setup.** Project set up, with a tool that unpacks the Dreamcast disc dump and one that opens the Windows CE image and extracts the game program.
@@ -52,10 +52,15 @@ and nothing from the game is in this project. Movies, menus, sound and level 1 a
 11. **n5: music.** A flat boost and an automatic gain were tried, then measured. The level music is about as loud as the cutscene music, so it is left as the game has it.
 12. **n6: publishing.** Launcher with game-folder selection and Install, debug logging removed, licence and notices added.
 13. **n6: stutter and skull.** A half-second stutter (a thread wake-up that was missed) is fixed. The skull item now shows the frozen enemy in icy blue where you hit it, with its pose held, and it shatters when you hit it or when the timer runs out.
+14. **n6: game icon.** The axe icon (by Wayne, used with permission) is on the game, the launcher and the desktop shortcut.
+15. **n6: controller rumble.** The Dreamcast Jump Pack rumble now drives the real controller. We added our own rumble for combat, breaking boxes and doors, water, climbing and landing.
+16. **n6: CD audio.** The game plays some of its sound (the opening scene and the enemy introductions) as CD audio tracks. The runtime now answers the game's CD drive commands and plays the tracks from your own disc. This fixed the sounds that were missing near the start of level 1. The install copies the disc's CD tracks into your NMCII folder (`game\cdaudio`); nothing from the disc is in this project.
+17. **n6: options.** A Rumble option (Enhanced, Game default or Off) in the in-game options, and the menu now matches the launcher's artwork.
+18. **n6: clean-up.** The developer tools are gone: the test keys, the memory trace and function profile, the timing log, and the dumps of sounds, textures and frames. The game now writes only `logs\run.log`, your saves and the screenshots you ask for (F12). If the game freezes inside its own code, the log says what it was doing.
 
-Known issues: frame rate drops in level 1 (software rasteriser), the axe gleam is missing, 60 fps has the pool-ledge bug, the level music is quiet, a few sound effects are missing near the start of level 1, and controller rumble is not supported yet.
+Known issues: the axe gleam is missing in some later cases, 60 fps has the pool-ledge bug, and the game's other CD sounds (beyond the opening scenes) have not all been checked. Rarely the game can freeze (seen about twice in two full levels): close it and reload your save, and save often.
 
 ## Legal
 
-Licensed under the MIT licence (LICENSE), third-party parts in NOTICE.md. Do not share the translated output (`work/`), your game files, your saves or screenshots.
+Licensed under the MIT licence (LICENSE), third-party parts in NOTICE.md. Do not share the translated output (`work/`), your game files, your saves, snapshots or screenshots.
 Nobody here is giving legal advice: check the rules where you live.

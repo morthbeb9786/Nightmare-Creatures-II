@@ -35,9 +35,16 @@ static void d3d_CreateDevice2(Cpu& c) {
     fprintf(stderr, "[d3d] device created, target %ux%u\n", d->rt ? d->rt->w : 0, d->rt ? d->rt->h : 0);
     wr32(ARG(3), com_new("IDirect3DDevice3", d)); RET(0);
 }
+// The texture the device has set stays alive until another one is set (as in Direct3D, where SetTexture holds a reference).
+static void dev_set_tex(Dev* d, Surf* t) {
+    if (t == d->tex) return;
+    if (t) g_surf_users[t]++;
+    Surf* old = d->tex; d->tex = t;
+    if (old) surf_unref(old);
+}
 static std::map<uint32_t, Surf*> g_texh; static uint32_t g_texh_next = 0x100;
 static void tex_GetHandle(Cpu& c) {
-    Surf* s = surf_of(ARG(0)); uint32_t h = g_texh_next++; g_texh[h] = s; wr32(ARG(2), h);
+    Surf* s = surf_of(ARG(0)); uint32_t h = g_texh_next++; g_texh[h] = s; if (s) g_surf_users[s]++; wr32(ARG(2), h);   // a handle keeps its texture for good
     fprintf(stderr, "[d3d] texture handle %u -> %ux%u\n", h, s ? s->w : 0, s ? s->h : 0); RET(0);
 }
 static void tex_Load(Cpu& c) {
@@ -48,9 +55,8 @@ static void tex_Load(Cpu& c) {
 static void dev_SetRenderState(Cpu& c) {
     Dev* d = g_dev; if (!d) { RET(0); return; }
     uint32_t st = ARG(1), v = ARG(2); RState& r = d->rs;
-    { static const bool rl = getenv("NMCII_RSLOG") != nullptr; static int n = 0; if (rl && g_flips > 1850 && n++ < 80) fprintf(stderr, "[rs] flip %llu RS %u = %x\n", (unsigned long long)g_flips, st, v); }
     switch (st) {
-    case 1: { auto it = g_texh.find(v); d->tex = it == g_texh.end() ? nullptr : it->second; break; }
+    case 1: { auto it = g_texh.find(v); dev_set_tex(d, it == g_texh.end() ? nullptr : it->second); break; }
     case 3: r.addr = v == 3 ? 3 : 1; break;
     case 7: r.zenable = v != 0; break;
     case 14: r.zwrite = v != 0; break;
@@ -82,7 +88,7 @@ static void dev_SetTextureStageState(Cpu& c) {
 static void dev_SetTexture(Cpu& c) {
     Dev* d = g_dev; if (!d) { RET(0); return; }
     static int n = 0;
-    if (ARG(1) == 0) d->tex = ARG(2) ? surf_of(ARG(2)) : nullptr;
+    if (ARG(1) == 0) dev_set_tex(d, ARG(2) ? surf_of(ARG(2)) : nullptr);
     if (n++ < 12) fprintf(stderr, "[d3d] SetTexture stage=%u obj=%08x -> %s %ux%u pf=%x/%u\n", ARG(1), ARG(2), d->tex ? "surface" : "none", d->tex ? d->tex->w : 0, d->tex ? d->tex->h : 0, d->tex ? d->tex->pf[1] : 0, d->tex ? d->tex->pf[3] : 0);
     RET(0);
 }
@@ -100,8 +106,6 @@ static void vp_Clear2(Cpu& c) {
     Dev* d = g_dev; if (!d || !d->rt) { RET(0); return; }
     g_dbg_clears++;
     uint32_t n = ARG(1), rects = ARG(2), flags = ARG(3), color = STACKARG(0); float z = u2fl(STACKARG(1));
-    { static const bool cl = getenv("NMCII_CLEARLOG") != nullptr; static int k = 0; if (cl && g_flips > 1850 && k++ < 40) fprintf(stderr, "[clear] flip %llu n=%u flags=%x color=%08x z=%f zfunc=%d zen=%d zwrite=%d depth=%s\n", (unsigned long long)g_flips, n, flags, color, z, d->rs.zfunc, d->rs.zenable, d->rs.zwrite, make_target(d).depth ? "yes" : "NO"); }
-    d->rs.zinv = true; d->rs.rhwdepth = true; z = 0.f;      // depth is 1/w based: larger is nearer, cleared to 0
     if (gpu_render_active()) {
         uint32_t lw = d->rt->w, lh = d->rt->h;
         if (n == 0 || !rects) gpu_clear(flags & 1, flags & 2, color, 0, 0, (int)lw, (int)lh);
@@ -149,10 +153,9 @@ static void emit_tri(Dev* d, uint32_t fvf, const CV& a, const CV& b, const CV& c
             static uint32_t pf565[8] = { 32, 0x40, 0, 16, 0xF800, 0x07E0, 0x001F, 0 };
             if (gpu) { gts.key = d->tex; gts.movie = true; gts.pix565 = dcy.data(); gts.w = TW; gts.h = TH; gts.serial = ser; has_gts = true; }
             else { tx.p = (const uint8_t*)dcy.data(); tx.w = TW; tx.h = TH; tx.pitch = TW * 2; tx.setup(pf565); txp = &tx; }
-            if (getenv("NMCII_DCYLOG")) { static int n = 0; if (n++ < 8) fprintf(stderr, "[dcy] tri (%.1f,%.1f) uv(%.3f,%.3f) (%.1f,%.1f) uv(%.3f,%.3f) (%.1f,%.1f) uv(%.3f,%.3f)\n", a.x, a.y, a.u, a.v, b.x, b.y, b.u, b.v, c3.x, c3.y, c3.u, c3.v); }
         }
     }
-    if (!txp && !has_gts && d->tex) {
+    if (!txp && !has_gts && d->tex && d->tex->mem) {
         if (gpu) { gts.key = d->tex; gts.mem = G + d->tex->mem; gts.w = (int)d->tex->w; gts.h = (int)d->tex->h; gts.pitch = (int)d->tex->pitch; memcpy(gts.pf, d->tex->pf, sizeof gts.pf); has_gts = true; }
         else { tx.p = G + d->tex->mem; tx.w = d->tex->w; tx.h = d->tex->h; tx.pitch = d->tex->pitch; tx.setup(d->tex->pf); txp = &tx; }
     }
@@ -230,77 +233,6 @@ static void emit_tri(Dev* d, uint32_t fvf, const CV& a, const CV& b, const CV& c
     }
     for (int i = 1; i + 1 < k; i++) tri(rv[0], rv[i], rv[i + 1]);
 }
-// F12 also saves, for every draw of the frame that follows, the part of the texture that draw samples (alpha shown against magenta)
-// into screenshots/shot_NNN_draws/dNN.bmp, so a model that draws wrongly can be matched to its texture by eye.
-static void shot_dump_draw(Dev* d, const std::vector<CV>& cv, int ns, float& u0, float& v0, float& u1, float& v1) {
-    u0 = v0 = 1e9f; u1 = v1 = -1e9f; for (auto& v : cv) { u0 = std::min(u0, v.u); v0 = std::min(v0, v.v); u1 = std::max(u1, v.u); v1 = std::max(v1, v.v); }
-    if (!d->tex || cv.empty() || ns > 60) return;
-    const auto* t = d->tex; const int W = (int)t->w, H = (int)t->h; if (W <= 0 || H <= 0 || W > 2048 || H > 2048) return;
-    int cx0 = 0, cy0 = 0, cx1 = W, cy1 = H;
-    if (u0 >= -0.01f && u1 <= 1.01f && v0 >= -0.01f && v1 <= 1.01f) { cx0 = std::max(0, (int)floorf(u0 * W)); cx1 = std::min(W, (int)ceilf(u1 * W) + 1); cy0 = std::max(0, (int)floorf(v0 * H)); cy1 = std::min(H, (int)ceilf(v1 * H) + 1); }
-    if (cx1 <= cx0 || cy1 <= cy0) return;
-    const int cw = cx1 - cx0, ch = cy1 - cy0; int step = 1; while (cw / step > 512 || ch / step > 512) step++;
-    const int ow = cw / step, oh = ch / step; if (ow < 1 || oh < 1) return;
-    static int made = -1; if (made != (int)g_shot_n) { made = (int)g_shot_n; char cmd[160]; snprintf(cmd, sizeof cmd, "mkdir screenshots\\shot_%03d_draws 2>nul", (int)g_shot_n); system(cmd); }
-    char nm[160]; snprintf(nm, sizeof nm, "screenshots/shot_%03d_draws/d%02d.bmp", (int)g_shot_n, ns); FILE* f = fopen(nm, "wb"); if (!f) return;
-    const int rowb = (ow * 3 + 3) & ~3; uint32_t size = 54 + rowb * oh; uint8_t hd[54] = { 'B', 'M' }; memcpy(hd + 2, &size, 4); uint32_t off = 54; memcpy(hd + 10, &off, 4); uint32_t ih = 40; memcpy(hd + 14, &ih, 4);
-    int32_t BW = ow, BH = oh; memcpy(hd + 18, &BW, 4); memcpy(hd + 22, &BH, 4); hd[26] = 1; hd[28] = 24; fwrite(hd, 1, 54, f);
-    const bool vqd = (t->pf[1] & 0x80) != 0; auto spr = [](uint32_t v) { uint32_t r = 0; for (int b = 0; b < 10; b++) r |= ((v >> b) & 1) << (2 * b); return r; };
-    std::vector<uint8_t> row(rowb);
-    for (int oy = oh - 1; oy >= 0; oy--) {
-        memset(row.data(), 0, rowb);
-        for (int ox = 0; ox < ow; ox++) {
-            const int x = cx0 + ox * step, y = cy0 + oy * step; uint16_t p;
-            if (vqd) { const uint8_t* base = G + t->mem; uint32_t m = (spr(x >> 1) << 1) | spr(y >> 1); uint32_t idx = base[2048 + m]; p = *(const uint16_t*)(base + idx * 8 + (((x & 1) << 1) | (y & 1)) * 2); }
-            else p = *(const uint16_t*)(G + t->mem + y * t->pitch + x * 2);
-            int r, g, b, a = 255;
-            if (t->pf[4] == 0xf800) { r = (p >> 11) * 255 / 31; g = ((p >> 5) & 63) * 255 / 63; b = (p & 31) * 255 / 31; }
-            else if (t->pf[4] == 0xf00) { a = ((p >> 12) & 15) * 17; r = ((p >> 8) & 15) * 17; g = ((p >> 4) & 15) * 17; b = (p & 15) * 17; }
-            else { a = (p >> 15) ? 255 : 0; r = ((p >> 10) & 31) * 255 / 31; g = ((p >> 5) & 31) * 255 / 31; b = (p & 31) * 255 / 31; }
-            r = (r * a + 200 * (255 - a)) / 255; g = (g * a) / 255; b = (b * a + 200 * (255 - a)) / 255;
-            row[ox * 3] = (uint8_t)b; row[ox * 3 + 1] = (uint8_t)g; row[ox * 3 + 2] = (uint8_t)r;
-        }
-        fwrite(row.data(), 1, rowb, f);
-    }
-    fclose(f);
-}
-// F12 geometry view: for every draw of the frame after the screenshot, a wireframe of the triangles it covers (shot_NNN_draws/gNN.bmp, half size),
-// plus one overview (shot_NNN_draws/overview.bmp) with every draw in its own colour, so a model that draws only in part shows up at once.
-static void shot_geo(const std::vector<CV>& cv, uint32_t type, int ns, uint32_t vb, const uint32_t* idx, uint32_t n) {
-    if (ns > 60 || cv.size() < 3) return;
-    static int made = -1; static uint64_t lastf = ~0ull; static std::vector<uint8_t> over;
-    if (made != (int)g_shot_n) { made = (int)g_shot_n; char cmd[160]; snprintf(cmd, sizeof cmd, "mkdir screenshots\\shot_%03d_draws 2>nul", (int)g_shot_n); system(cmd); }
-    if (g_flips != lastf) { lastf = g_flips; over.assign(640 * 480 * 3, 0); }
-    static const uint8_t pal[12][3] = { {255,60,60},{60,255,60},{80,120,255},{255,255,60},{60,255,255},{255,60,255},{255,160,40},{255,255,255},{170,90,255},{160,255,80},{255,140,190},{150,150,150} };
-    static const char* pn[12] = { "red","green","blue","yellow","cyan","magenta","orange","white","purple","lime","pink","grey" };
-    const uint8_t* c = pal[(ns - 1) % 12];
-    std::vector<uint8_t> one(320 * 240 * 3, 0);
-    auto line = [&](float ax, float ay, float bx, float by) {
-        if (!(fabsf(ax) < 6000 && fabsf(ay) < 6000 && fabsf(bx) < 6000 && fabsf(by) < 6000)) return;
-        int steps = (int)std::max(fabsf(bx - ax), fabsf(by - ay)); if (steps > 4000) return; if (steps < 1) steps = 1;
-        for (int i = 0; i <= steps; i++) {
-            float t = (float)i / steps; int x = (int)(ax + (bx - ax) * t), y = (int)(ay + (by - ay) * t);
-            if (x >= 0 && x < 640 && y >= 0 && y < 480) { uint8_t* p = &over[(y * 640 + x) * 3]; p[0] = c[2]; p[1] = c[1]; p[2] = c[0]; }
-            int hx = x / 2, hy = y / 2; if (hx >= 0 && hx < 320 && hy >= 0 && hy < 240) { uint8_t* p = &one[(hy * 320 + hx) * 3]; p[0] = 255; p[1] = 255; p[2] = 255; }
-        }
-    };
-    uint32_t tris = 0, imin = 0xffffffffu, imax = 0;
-    auto tri3 = [&](size_t a, size_t b, size_t e) { line(cv[a].x, cv[a].y, cv[b].x, cv[b].y); line(cv[b].x, cv[b].y, cv[e].x, cv[e].y); line(cv[e].x, cv[e].y, cv[a].x, cv[a].y); tris++; };
-    if (type == 4) for (size_t i = 0; i + 2 < cv.size(); i += 3) tri3(i, i + 1, i + 2);
-    else if (type == 5) for (size_t i = 0; i + 2 < cv.size(); i++) tri3(i, i + 1, i + 2);
-    else if (type == 6) for (size_t i = 1; i + 1 < cv.size(); i++) tri3(0, i, i + 1);
-    if (idx) for (uint32_t i = 0; i < n; i++) { imin = std::min(imin, idx[i]); imax = std::max(imax, idx[i]); }
-    auto wr = [&](const char* nm, const std::vector<uint8_t>& px, int W, int H) {
-        FILE* f = fopen(nm, "wb"); if (!f) return; uint32_t size = 54 + W * H * 3; uint8_t hd[54] = { 'B', 'M' }; memcpy(hd + 2, &size, 4); uint32_t off = 54; memcpy(hd + 10, &off, 4); uint32_t ih = 40; memcpy(hd + 14, &ih, 4);
-        int32_t BW = W, BH = H; memcpy(hd + 18, &BW, 4); memcpy(hd + 22, &BH, 4); hd[26] = 1; hd[28] = 24; fwrite(hd, 1, 54, f);
-        for (int y = H - 1; y >= 0; y--) fwrite(&px[y * W * 3], 1, W * 3, f);          // W*3 is a multiple of 4 for 640 and 320
-        fclose(f);
-    };
-    char nm[160]; snprintf(nm, sizeof nm, "screenshots/shot_%03d_draws/g%02d.bmp", (int)g_shot_n, ns); wr(nm, one, 320, 240);
-    snprintf(nm, sizeof nm, "screenshots/shot_%03d_draws/overview.bmp", (int)g_shot_n); wr(nm, over, 640, 480);
-    fprintf(stderr, "[shotgeo] #%d colour=%s vb=%x tris=%u idx=%u..%u\n", ns, pn[(ns - 1) % 12], vb, tris, imin == 0xffffffffu ? 0 : imin, imax);
-}
-bool ghost_key_pressed();   // F6, defined in display.cpp
 static void draw_prim(Dev* d, uint32_t type, uint32_t fvf, uint32_t verts, const uint32_t* idx, uint32_t n) {
     if (!d || !d->rt) return;
     d->draws++; g_dbg_draws++;
@@ -308,20 +240,13 @@ static void draw_prim(Dev* d, uint32_t type, uint32_t fvf, uint32_t verts, const
     static std::vector<CV> cv; cv.clear();
     auto get = [&](uint32_t i) { CV v; decode_vertex(d, fvf, verts + stride * (idx ? idx[i] : i), v); return v; };
     for (uint32_t i = 0; i < n; i++) cv.push_back(get(i));
-    // TEST: the skull's "frozen" enemy is drawn by the game as a half-bright grey additive ghost. F6 cycles other looks for that one draw
-    // (5 = the starting style; 0 = as the game asks, 1 = twice as bright, 2 = ice blue additive, 3 = solid body with an ice-blue tint, 4 = twice as bright with the depth test off, 5 = draw nothing: mist, then shards).
-    // TIMELINE: one short line per frame for the enemy model (the 1761 / 1674 vertex draws), so its distance can be followed through the skull effect
-    if (fvf == 0x1c4 && (n == 1761 || n == 1674) && cv[0].w > 0) { static uint64_t lastf = ~0ull; static int lines = 0; if (g_flips != lastf && lines < 8000) { lastf = g_flips; lines++;
-        float x0 = 1e9f, y0 = 1e9f, x1 = -1e9f, y1 = -1e9f; for (auto& v : cv) { if (v.w > 0) { x0 = std::min(x0, v.x); y0 = std::min(y0, v.y); x1 = std::max(x1, v.x); y1 = std::max(y1, v.y); } }
-        fprintf(stderr, "[enemy] flip %llu n=%u box=(%.0f,%.0f)-(%.0f,%.0f) rhw0=%.3f col0=%08x\n", (unsigned long long)g_flips, n, x0, y0, x1, y1, cv[0].w, cv[0].col); } }
-    static int ghost_style = getenv("NMCII_GHOST") ? atoi(getenv("NMCII_GHOST")) : 6; auto saved_rs = d->rs; bool ghost = false, skipdraw = false;
-    if ((ghost_style == 5 || ghost_style >= 6) && fvf == 0x1c4 && n == 87 && d->rs.ablend && d->rs.srcblend == 5 && cv[0].col == 0xffffffffu && cv[0].u > 0.55f && cv[0].u < 0.78f && cv[0].v > 0.7f && cv[0].v < 0.86f) skipdraw = true;   // the loose arm piece
+    // The skull item: the game draws the frozen enemy as a half-bright grey additive ghost. We draw it as icy blue instead and leave out the loose arm piece (the shards come later).
+    auto saved_rs = d->rs; bool ghost = false, skipdraw = false;
+    if (fvf == 0x1c4 && n == 87 && d->rs.ablend && d->rs.srcblend == 5 && cv[0].col == 0xffffffffu && cv[0].u > 0.55f && cv[0].u < 0.78f && cv[0].v > 0.7f && cv[0].v < 0.86f) skipdraw = true;   // the loose arm piece
     if (fvf == 0x1c4 && d->rs.ablend && d->rs.srcblend == 2 && d->rs.dstblend == 2 && n >= 300 && cv[0].col == 0xff7f7f7fu) {
         ghost = true;
-        if (ghost_key_pressed()) { ghost_style = (ghost_style + 1) % 8; fprintf(stderr, "[ghost] style %d\n", ghost_style); }
-        uint32_t nc = 0xff7f7f7fu;
-        switch (ghost_style) { case 1: nc = 0xffffffffu; break; case 2: nc = 0xff6098ffu; break; case 3: nc = 0xffa0c8ffu; d->rs.srcblend = 5; d->rs.dstblend = 6; break; case 4: nc = 0xffffffffu; d->rs.zenable = false; break; case 5: skipdraw = true; break; case 6: nc = 0xff5aa8ffu; d->rs.srcblend = 5; d->rs.dstblend = 6; break; case 7: nc = 0xff90d0ffu; d->rs.srcblend = 5; d->rs.dstblend = 6; break; default: break; }
-        if (ghost_style) for (auto& v : cv) v.col = nc;
+        d->rs.srcblend = 5; d->rs.dstblend = 6;
+        for (auto& v : cv) v.col = 0xff5aa8ffu;
     }
     if (!skipdraw) switch (type) {
     case 4: for (uint32_t i = 0; i + 2 < n; i += 3) emit_tri(d, fvf, cv[i], cv[i + 1], cv[i + 2]); break;
@@ -330,39 +255,6 @@ static void draw_prim(Dev* d, uint32_t type, uint32_t fvf, uint32_t verts, const
     default: break;                                    // points and lines are not drawn yet
     }
     if (ghost) d->rs = saved_rs;
-    if (g_shotlog == 2) {      // the frame after an F12 screenshot: list every draw with its blend state and screen box
-        static int ns = 0; static uint64_t lastf = ~0ull; if (g_flips != lastf) { lastf = g_flips; ns = 0; fprintf(stderr, "[shotlog] ---- draws of flip %llu ----\n", (unsigned long long)g_flips); }
-        if (ns++ < 700) {
-            float x0 = 1e9f, y0 = 1e9f, x1 = -1e9f, y1 = -1e9f; for (auto& v : cv) { x0 = std::min(x0, v.x); y0 = std::min(y0, v.y); x1 = std::max(x1, v.x); y1 = std::max(y1, v.y); }
-            float su0, sv0, su1, sv1; shot_dump_draw(d, cv, ns, su0, sv0, su1, sv1);
-            shot_geo(cv, type, ns, verts, idx, n);
-            fprintf(stderr, "[shotlog] #%d type=%u fvf=%x n=%u box=(%.0f,%.0f)-(%.0f,%.0f) uv=(%.2f,%.2f)-(%.2f,%.2f) col0=%08x tex=", ns, type, fvf, n, x0, y0, x1, y1, su0, sv0, su1, sv1, n ? cv[0].col : 0u);
-            if (d->tex) fprintf(stderr, "%ux%u/pf%x/%x", d->tex->w, d->tex->h, d->tex->pf[1], d->tex->pf[4]); else fprintf(stderr, "none");
-            fprintf(stderr, " ablend=%d src=%d dst=%d atest=%d aref=%d afunc=%d z=%d zw=%d zf=%d colorop=%d alphaop=%d cull=%d\n", d->rs.ablend, d->rs.srcblend, d->rs.dstblend, d->rs.atest, d->rs.aref, d->rs.afunc, d->rs.zenable, d->rs.zwrite, d->rs.zfunc, d->rs.colorop, d->rs.alphaop, d->rs.cull);
-        }
-    }
-    { static const long from = getenv("NMCII_DRAWLOG_FROM") ? atol(getenv("NMCII_DRAWLOG_FROM")) : -1; static int left = 400;
-      static uint64_t lf = ~0ull; static int pc = 0; if (g_flips != lf) { lf = g_flips; pc = 0; }
-      if (from >= 0 && (long)g_flips >= from && g_flips % 50 == 0 && pc < 150 && left > 0) { pc++;
-        fprintf(stderr, "[drawlog] flip %llu type=%u fvf=%x n=%u tex=%s z=%d zw=%d ab=%d cull=%d vp=%d,%d,%d,%d", (unsigned long long)g_flips, type, fvf, n, d->tex ? "yes" : "no", d->rs.zenable, d->rs.zwrite, d->rs.ablend, d->rs.cull, d->vx, d->vy, d->vw, d->vh);
-        if (n) fprintf(stderr, " v0=(%.2f %.2f %.2f %.3f) col=%08x uv=(%.2f %.2f)", cv[0].x, cv[0].y, cv[0].z, cv[0].w, cv[0].col, cv[0].u, cv[0].v);
-        if (d->tex && getenv("NMCII_TEXDUMP")) { static std::set<const void*> done; if (done.insert(d->tex).second && done.size() <= 14) { char nm[600]; const char* dd = getenv("NMCII_DUMP_DIR"); snprintf(nm, sizeof nm, "%s/tex_%zu.ppm", dd ? dd : ".", done.size()); FILE* f = fopen(nm, "wb"); if (f) { fprintf(f, "P6\n%u %u\n255\n", d->tex->w, d->tex->h);
-            bool vqd = (d->tex->pf[1] & 0x80) != 0; auto spr = [](uint32_t v) { uint32_t r = 0; for (int b = 0; b < 10; b++) r |= ((v >> b) & 1) << (2 * b); return r; };
-            for (uint32_t y = 0; y < d->tex->h; y++) for (uint32_t x = 0; x < d->tex->w; x++) { uint16_t p; if (vqd) { const uint8_t* base = G + d->tex->mem; uint32_t m = (spr(x >> 1) << 1) | spr(y >> 1); uint32_t idx = base[2048 + m]; p = *(const uint16_t*)(base + idx * 8 + (((x & 1) << 1) | (y & 1)) * 2); } else p = *(uint16_t*)(G + d->tex->mem + y * d->tex->pitch + x * 2); uint8_t rgb[3];
-                if (d->tex->pf[4] == 0xf800) { rgb[0] = (p >> 11) * 255 / 31; rgb[1] = ((p >> 5) & 63) * 255 / 63; rgb[2] = (p & 31) * 255 / 31; } else if (d->tex->pf[4] == 0xf00) { rgb[0] = ((p >> 8) & 15) * 17; rgb[1] = ((p >> 4) & 15) * 17; rgb[2] = (p & 15) * 17; } else { rgb[0] = ((p >> 10) & 31) * 255 / 31; rgb[1] = ((p >> 5) & 31) * 255 / 31; rgb[2] = (p & 31) * 255 / 31; }
-                fwrite(rgb, 1, 3, f); } fclose(f); fprintf(stderr, "[texdump] wrote %s\n", nm); } } }
-        if (d->tex) { size_t nz = 0, tot = (size_t)d->tex->pitch * d->tex->h; const uint8_t* q = G + d->tex->mem; for (size_t i = 0; i < tot; i++) nz += q[i] != 0;
-            fprintf(stderr, " TEX %ux%u pf=%x/%u masks=%x,%x,%x,%x nonzero=%zu/%zu", d->tex->w, d->tex->h, d->tex->pf[1], d->tex->pf[3], d->tex->pf[4], d->tex->pf[5], d->tex->pf[6], d->tex->pf[7], nz, tot); }
-        fprintf(stderr, "\n");
-        if (n == 4 && type == 6) for (uint32_t i = 0; i < 4; i++) fprintf(stderr, "   q%u: x=%.2f y=%.2f z=%.3f w=%.3f col=%08x uv=%.3f,%.3f\n", i, cv[i].x, cv[i].y, cv[i].z, cv[i].w, cv[i].col, cv[i].u, cv[i].v);
-        if (!(fvf & 4) && left > 50) { for (int t = 0; t < 3; t++) { fprintf(stderr, "   M%d:", t); for (int i = 0; i < 16; i++) fprintf(stderr, " %.3f", d->M[t][i]); fprintf(stderr, "\n"); } }
-      } }
-    if (d->draws <= 12 || d->draws % 2000 == 0) {
-        fprintf(stderr, "[d3d] draw #%llu type=%u fvf=%x n=%u tex=%s zen=%d ab=%d cull=%d", (unsigned long long)d->draws, type, fvf, n, d->tex ? "yes" : "no", d->rs.zenable, d->rs.ablend, d->rs.cull);
-        if (n) fprintf(stderr, " v0=(%.1f %.1f %.2f %.3f) col=%08x uv=(%.2f %.2f)", cv[0].x, cv[0].y, cv[0].z, cv[0].w, cv[0].col, cv[0].u, cv[0].v);
-        fprintf(stderr, "\n");
-        if (d->draws <= 3) for (uint32_t i = 0; i < n && i < 4; i++) fprintf(stderr, "    v%u: x=%.1f y=%.1f z=%.3f rhw=%.3f col=%08x spec=%08x u=%.3f v=%.3f\n", i, cv[i].x, cv[i].y, cv[i].z, cv[i].w, cv[i].col, cv[i].spec, cv[i].u, cv[i].v);
-    }
 }
 struct PerfScope { std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now(); uint32_t n; PerfScope(uint32_t v) : n(v) {} ~PerfScope() { g_perf_draw_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(); g_perf_draws++; g_perf_verts += n; } };
 static void dev_DrawPrimitive(Cpu& c) { PerfScope ps(STACKARG(0)); draw_prim(g_dev, ARG(1), ARG(2), ARG(3), nullptr, STACKARG(0)); RET(0); }

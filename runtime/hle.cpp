@@ -18,22 +18,10 @@ static void ret_double(Cpu& c, double v) { if (mathlog_on()) { g_mathlog_n++; fp
 static void os_dbgstr(Cpu& c) { fprintf(stderr, "[game] %s", wide_to_utf8(gwstr(ARG(0))).c_str()); }
 
 // ---- C runtime: memory and strings ---------------------------------------------------------------
-// debug watch (watch.txt) for bulk writes: memcpy/memset into the watched range are logged when they change it
-static void watch_bulk(Cpu& c, const char* what, uint32_t d, uint32_t src, uint32_t n, void (*op)(uint32_t, uint32_t, uint32_t)) {
-    bool hit = g_wlen && n && d < g_wlo + g_wlen && d + n > g_wlo;
-    uint8_t before[1024]; uint32_t len = g_wlen > 1024 ? 1024 : g_wlen;
-    if (hit) memcpy(before, G + g_wlo, len);
-    op(d, src, n);
-    if (!hit || memcmp(before, G + g_wlo, len) == 0) return;
-    static int cnt = 0; if (cnt++ >= 20000) return;
-    fprintf(stderr, "[watch] %s dst=%08x src=%08x n=%u, changed:", what, d, src, n);
-    for (uint32_t i = 0; i + 4 <= len; i += 4) { uint32_t a, b; memcpy(&a, before + i, 4); memcpy(&b, G + g_wlo + i, 4); if (a != b) { float f; memcpy(&f, &b, 4); fprintf(stderr, " %08x=%g", g_wlo + i, f); } }
-    fprintf(stderr, "  calls (newest first):"); for (int i = 0; i < 8; i++) fprintf(stderr, " %x", t_ring[(t_ringn - 1 - i) & 255]); fprintf(stderr, "  pr=%x\n", c.pr);
-}
 static void do_memmove(uint32_t d, uint32_t s, uint32_t n) { memmove(G + d, G + s, n); }
 static void do_memset(uint32_t d, uint32_t v, uint32_t n) { memset(G + d, (int)v, n); }
-static void os_memcpy(Cpu& c) { watch_bulk(c, "memcpy", ARG(0), ARG(1), ARG(2), do_memmove); RET(ARG(0)); }
-static void os_memset(Cpu& c) { watch_bulk(c, "memset", ARG(0), ARG(1), ARG(2), do_memset); RET(ARG(0)); }
+static void os_memcpy(Cpu& c) { do_memmove(ARG(0), ARG(1), ARG(2)); RET(ARG(0)); }
+static void os_memset(Cpu& c) { do_memset(ARG(0), ARG(1), ARG(2)); RET(ARG(0)); }
 static void os_memcmp(Cpu& c) { RET(memcmp(G + ARG(0), G + ARG(1), ARG(2))); }
 static void os_strlen(Cpu& c) { RET(strlen(gstr(ARG(0)))); }
 static void os_strcpy(Cpu& c) { strcpy(gstr(ARG(0)), gstr(ARG(1))); RET(ARG(0)); }

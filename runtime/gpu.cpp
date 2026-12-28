@@ -36,12 +36,12 @@ const DispCfg& display_cfg() {
         else if (!strcmp(k, "renderer")) g_c.renderer = v; else if (!strcmp(k, "render_height")) g_c.render_h = v; else if (!strcmp(k, "msaa")) g_c.msaa = v;
         else if (!strcmp(k, "anisotropy")) g_c.aniso = v; else if (!strcmp(k, "texture_filter")) g_c.tex_filter = v; else if (!strcmp(k, "mipmaps")) g_c.mipmaps = v;
         else if (!strcmp(k, "fps_limit")) g_c.fps_limit = v; else if (!strcmp(k, "logic_hz")) g_c.logic_hz = v; else if (!strcmp(k, "fps_movie")) g_c.fps_movie = v; else if (!strcmp(k, "depth_mode")) g_c.depth_mode = v; else if (!strcmp(k, "debug_view")) g_c.debug_view = v;
-        else if (!strcmp(k, "upscaler")) g_c.upscaler = v; else if (!strcmp(k, "sharpness")) g_c.sharpness = v;
+        else if (!strcmp(k, "rumble")) g_c.rumble = v; else if (!strcmp(k, "upscaler")) g_c.upscaler = v; else if (!strcmp(k, "sharpness")) g_c.sharpness = v;
     }
     fclose(f);
     g_c.win_h = std::min(4320, std::max(240, g_c.win_h)); g_c.render_h = std::min(4320, std::max(240, g_c.render_h));
     g_c.fps_limit = std::min(240, std::max(10, g_c.fps_limit)); if (g_c.logic_hz < 0 || g_c.logic_hz >= g_c.fps_limit) g_c.logic_hz = 0; if (g_c.fps_movie <= 0) g_c.fps_movie = g_c.fps_limit; g_c.fps_movie = std::min(240, std::max(10, g_c.fps_movie));
-    g_c.sharpness = std::min(10, std::max(0, g_c.sharpness)); g_c.upscaler = g_c.upscaler ? 1 : 0;
+    g_c.rumble = std::min(2, std::max(0, g_c.rumble)); g_c.sharpness = std::min(10, std::max(0, g_c.sharpness)); g_c.upscaler = g_c.upscaler ? 1 : 0;
     g_c.aniso = std::min(16, std::max(1, g_c.aniso)); if (g_c.msaa != 2 && g_c.msaa != 4 && g_c.msaa != 8) g_c.msaa = 1;
     fprintf(stderr, "[display] display.cfg: window_height=%d fullscreen=%d filter=%d vsync=%d gpu_present=%d renderer=%d render_height=%d msaa=%d anisotropy=%d texture_filter=%d mipmaps=%d depth_mode=%d debug_view=%d fps_limit=%d logic_hz=%d fps_movie=%d upscaler=%d sharpness=%d\n",
         g_c.win_h, g_c.fullscreen, g_c.filter, g_c.vsync, g_c.gpu_present, g_c.renderer, g_c.render_h, g_c.msaa, g_c.aniso, g_c.tex_filter, g_c.mipmaps, g_c.depth_mode, g_c.debug_view, g_c.fps_limit, g_c.logic_hz, g_c.fps_movie, g_c.upscaler, g_c.sharpness);
@@ -53,7 +53,7 @@ bool display_cfg_save() {
     const DispCfg& d = display_cfg();
     struct KV { const char* k; int v; } kv[] = { {"window_height", d.win_h}, {"fullscreen", d.fullscreen}, {"filter", d.filter}, {"vsync", d.vsync}, {"gpu_present", d.gpu_present}, {"renderer", d.renderer},
         {"render_height", d.render_h}, {"msaa", d.msaa}, {"anisotropy", d.aniso}, {"texture_filter", d.tex_filter}, {"mipmaps", d.mipmaps}, {"depth_mode", d.depth_mode}, {"debug_view", d.debug_view},
-        {"fps_limit", d.fps_limit}, {"fps_movie", d.fps_movie}, {"logic_hz", d.logic_hz}, {"upscaler", d.upscaler}, {"sharpness", d.sharpness} };
+        {"fps_limit", d.fps_limit}, {"fps_movie", d.fps_movie}, {"logic_hz", d.logic_hz}, {"upscaler", d.upscaler}, {"sharpness", d.sharpness}, {"rumble", d.rumble} };
     const int N = (int)(sizeof kv / sizeof kv[0]);
     std::vector<std::string> lines; bool done[32] = {};
     if (FILE* f = fopen("display.cfg", "rb")) {
@@ -81,6 +81,7 @@ void gpu_set_logical(int, int) {}
 void gpu_tri(const GpuState&, const GpuTexSrc*, const GpuVert*, int, int, int, int) {}
 void gpu_clear(bool, bool, uint32_t, int, int, int, int) {}
 void gpu_end_frame() {}
+void gpu_forget_texture(const void*) {}
 bool gpu_save_screenshot(const char*) { return false; }
 const char* gpu_describe() { return "software renderer"; }
 bool gpu_present_ready() { return false; }
@@ -650,6 +651,15 @@ static uint64_t draw_cmds(const std::vector<Cmd>& cmds) {
     if (rn.msaa > 1) cx->ResolveSubresource(rn.resolved, 0, rn.rt, 0, DXGI_FORMAT_R8G8B8A8_UNORM);
     return ndraw;
 }
+// Textures the game released: their graphics card copies are kept until the frame that may still draw them is finished, then freed.
+static std::vector<std::pair<ID3D11Texture2D*, ID3D11ShaderResourceView*>> g_dead_tex;
+void gpu_forget_texture(const void* key) {
+    if (!key || !rn.ok) return;
+    std::lock_guard<std::mutex> lk(g_mu);
+    auto it = rn.tex.find(key); if (it == rn.tex.end()) return;
+    if (it->second.t || it->second.srv) g_dead_tex.push_back({ it->second.t, it->second.srv });
+    rn.tex.erase(it); rn.tex_gen++;                    // the last finished frame may use it: do not draw that one again
+}
 void gpu_end_frame() {
     if (!rn.ok) return;
     std::lock_guard<std::mutex> lk(g_mu);
@@ -665,6 +675,7 @@ void gpu_end_frame() {
         if (SUCCEEDED(cx->Map(rn.vb, 0, D3D11_MAP_WRITE_DISCARD, 0, &ms))) { memcpy(ms.pData, rn.verts.data(), rn.verts.size() * sizeof(GV)); cx->Unmap(rn.vb, 0); }
     }
     uint64_t ndraw = draw_cmds(rn.cmds);
+    for (auto& dt : g_dead_tex) { rel(dt.second); rel(dt.first); } g_dead_tex.clear();   // released textures: nothing recorded can use them any more
     rn.have_frame = true; rn.frame++;
     { static uint64_t n = 0; if (++n % 1800 == 1) fprintf(stderr, "[gpu] frame %llu: %zu draws, %zu vertices, %zu textures cached\n", (unsigned long long)n, (size_t)ndraw, rn.verts.size(), rn.tex.size()); }
     rn.last_cmds.swap(rn.cmds); rn.last_gen = rn.tex_gen; rn.last_valid = !rn.last_cmds.empty() && !rn.verts.empty();

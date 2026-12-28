@@ -1,5 +1,5 @@
 // menu.cpp: the in-game pause menu: Return to Game, Options (display mode, window size, render resolution, anti-aliasing,
-// anisotropic filtering, texture filtering, upscaler, sharpness, frame rate) and Exit Game. Every change is applied at once and
+// anisotropic filtering, texture filtering, upscaler, sharpness, frame rate, rumble) and Exit Game. Every change is applied at once and
 // written to display.cfg. Our own code; the text is drawn with the Windows fonts into a picture that the Direct3D presenter shows over the game.
 #include "menu.h"
 #include "gpu.h"
@@ -12,6 +12,7 @@
 #include <vector>
 #include <algorithm>
 #include <cstdarg>
+#include <cmath>
 extern uint64_t g_flips;
 static inline uint64_t g_flips_for_menu() { return g_flips; }
 
@@ -34,7 +35,7 @@ const int kRenderH[] = { 720, 1080, 1440, 2160 };
 const int kWinH[] = { 720, 900, 1080, 1200, 1440, 1620 };
 const int kMsaa[] = { 1, 2, 4, 8 };
 const int kAniso[] = { 1, 2, 4, 8, 16 };
-enum Opt { O_MODE, O_WINSIZE, O_RENDER, O_AA, O_ANISO, O_TEXF, O_UPS, O_SHARP, O_FPS, O_BACK, O_COUNT };
+enum Opt { O_MODE, O_WINSIZE, O_RENDER, O_AA, O_ANISO, O_TEXF, O_UPS, O_SHARP, O_FPS, O_RUMBLE, O_BACK, O_COUNT };
 
 template <size_t N> int idx_of(const int (&a)[N], int v) { int best = 0; for (size_t i = 0; i < N; i++) if (std::abs(a[i] - v) < std::abs(a[best] - v)) best = (int)i; return best; }
 
@@ -57,6 +58,7 @@ void options_rows(std::vector<Row>& rows) {
     rows[O_UPS] = { "Upscaler", c.upscaler ? "Sharp (FSR-style)" : "Off", true, true };
     rows[O_SHARP] = { "Sharpness", c.sharpness <= 0 ? "Off" : fmt("%d", c.sharpness), c.upscaler != 0, c.upscaler != 0 };
     rows[O_FPS] = { "Frame rate", c.fps_limit >= 60 ? "60 fps" : "30 fps (recommended)", true, true };
+    rows[O_RUMBLE] = { "Rumble", c.rumble == 2 ? "Enhanced (default)" : c.rumble == 1 ? "Game default" : "Off", true, true };
     rows[O_BACK] = { "Back", "", true, false };
 }
 
@@ -75,6 +77,12 @@ void adjust(int row, int dir) {
     case O_UPS: { c.upscaler = c.upscaler ? 0 : 1; log_change(c.upscaler ? "upscaler: on" : "upscaler: off"); break; }
     case O_SHARP: { if (!c.upscaler) break; c.sharpness = std::min(10, std::max(0, c.sharpness + dir)); log_change(fmt("sharpness: %d", c.sharpness).c_str()); break; }
     case O_FPS: { int want = c.fps_limit >= 60 ? 30 : 60; c.fps_limit = want; log_change(fmt("frame rate: %d fps", want).c_str()); break; }
+    case O_RUMBLE: {   // Enhanced -> Game default -> Off (left/right cycle through them)
+        static const int order[3] = { 2, 1, 0 }; int i = 0; for (int k = 0; k < 3; k++) if (order[k] == c.rumble) i = k;
+        c.rumble = order[(i + (dir < 0 ? 2 : 1)) % 3]; log_change(fmt("rumble: %s", c.rumble == 2 ? "enhanced" : c.rumble == 1 ? "game default" : "off").c_str());
+        if (c.rumble == 0) { pad_rumble(false); pad_ambient(0, 0); }                 // off: stop whatever is going now
+        else if (c.rumble == 2) pad_pulse(0x6000, 0xA000, 250);                      // a short buzz so you feel the setting
+        break; }
     default: break;
     }
     g_dirty = true;
@@ -88,9 +96,9 @@ struct Txt { std::string s; int x, y, w, h; UINT fmt; COLORREF col; int font; };
 
 void render_menu(int cw, int ch) {
     const DispCfg& cfg = display_cfg();
-    const int fs = std::min(56, std::max(14, ch / 30)), pad = fs, rowh = fs * 17 / 10;
     std::vector<Row> rows; std::string title, hint; std::vector<std::pair<std::string, COLORREF>> notes;
-    const COLORREF WHITE = RGB(255, 255, 255), GOLD = RGB(255, 214, 64), GREY = RGB(170, 175, 185), WARN = RGB(255, 150, 60);
+    // the launcher's palette: warm cream text, dark red borders, a blood-red highlight, amber window light
+    const COLORREF WHITE = RGB(244, 226, 214), GOLD = RGB(255, 204, 130), GREY = RGB(176, 146, 138), WARN = RGB(255, 130, 110), DIM = RGB(110, 96, 100);
     if (g_scr == S_MAIN) {
         title = "PAUSED"; rows = { { "Return to Game", "" }, { "Options", "" }, { "Exit Game", "" } };
         hint = "Up / Down: choose     Enter or A: accept     Esc or View: return to game";
@@ -104,11 +112,16 @@ void render_menu(int cw, int ch) {
                                    notes.push_back({ "for example in level 1 you can be pulled back from the pool ledge.", WARN });
                                    notes.push_back({ "Go back to 30 fps if something looks wrong.", WARN }); }
         else notes.push_back({ "30 fps is how the game was made and is the recommended setting.", GREY });
+        notes.push_back({ "Rumble: Enhanced adds combat feel; Game default is the original.", GREY });
         notes.push_back({ "Changes apply at once and are saved to display.cfg.", GREY });
     }
     const int n = (int)rows.size();
+    int fs = std::min(56, std::max(14, ch / 30));
+    auto need = [&](int f) { return f + f * 2 + n * (f * 17 / 10) + (notes.empty() ? 0 : f / 2 + (int)notes.size() * (f * 10 / 8)) + f * 2 + f * 3; };      // the whole panel, including the street under the hint line
+    while (fs > 12 && need(fs) > ch - 10) fs--;
+    const int pad = fs, rowh = fs * 17 / 10, skyh = fs * 3;
     int pw = std::min(cw - 20, fs * 33), titleh = fs * 2, noteh = (int)notes.size() * (fs * 10 / 8), hinth = fs * 2;
-    int ph = pad + titleh + n * rowh + (notes.empty() ? 0 : fs / 2 + noteh) + hinth;
+    int ph = pad + titleh + n * rowh + (notes.empty() ? 0 : fs / 2 + noteh) + hinth + skyh;
     if (pw < 100 || ph > ch - 10) { ph = std::min(ph, ch - 10); }
     HDC dc = CreateCompatibleDC(nullptr);
     BITMAPINFO bi = {}; bi.bmiHeader.biSize = sizeof bi.bmiHeader; bi.bmiHeader.biWidth = pw; bi.bmiHeader.biHeight = -ph; bi.bmiHeader.biPlanes = 1; bi.bmiHeader.biBitCount = 32; bi.bmiHeader.biCompression = BI_RGB;
@@ -117,26 +130,55 @@ void render_menu(int cw, int ch) {
     HGDIOBJ oldbmp = SelectObject(dc, bmp); memset(bits, 0, (size_t)pw * ph * 4);
     HFONT ft = mkfont(fs * 13 / 10, FW_BOLD), fi = mkfont(fs, FW_SEMIBOLD), fsm = mkfont(fs * 78 / 100, FW_NORMAL);
     SetBkMode(dc, TRANSPARENT);
-    // panel picture (premultiplied RGBA, bytes R G B A)
+    // panel picture (premultiplied RGBA, bytes R G B A). It echoes the launcher: a dark night sky, a red moon, a row of houses with lit windows, dark red borders.
     std::vector<uint32_t> px((size_t)pw * ph);
     auto put = [&](int x, int y, int r, int g, int b, int a) { if (x < 0 || y < 0 || x >= pw || y >= ph) return; px[(size_t)y * pw + x] = (uint32_t)(r * a / 255) | ((uint32_t)(g * a / 255) << 8) | ((uint32_t)(b * a / 255) << 16) | ((uint32_t)a << 24); };
-    for (int y = 0; y < ph; y++) for (int x = 0; x < pw; x++) put(x, y, 10, 14, 24, 228);
-    for (int t = 0; t < 2; t++) for (int x = 0; x < pw; x++) { put(x, t, 90, 110, 150, 255); put(x, ph - 1 - t, 90, 110, 150, 255); }
-    for (int t = 0; t < 2; t++) for (int y = 0; y < ph; y++) { put(t, y, 90, 110, 150, 255); put(pw - 1 - t, y, 90, 110, 150, 255); }
+    auto over = [&](int x, int y, int r, int g, int b, int a) {
+        if (x < 0 || y < 0 || x >= pw || y >= ph || a <= 0) return; uint32_t d = px[(size_t)y * pw + x]; int inv = 255 - a;
+        px[(size_t)y * pw + x] = (uint32_t)(r * a / 255 + (int)(d & 255) * inv / 255) | ((uint32_t)(g * a / 255 + (int)((d >> 8) & 255) * inv / 255) << 8) | ((uint32_t)(b * a / 255 + (int)((d >> 16) & 255) * inv / 255) << 16) | ((uint32_t)(a + (int)((d >> 24) & 255) * inv / 255) << 24); };
+    for (int y = 0; y < ph; y++) {                                                                                                                            // night sky: dark above, a dull red glow at the horizon where the houses stand against it
+        int t = y * 255 / std::max(1, ph - 1); double hg = std::max(0.0, 1.0 - std::fabs(y - ph * 0.88) / (ph * 0.30)); hg *= hg; int gr = (int)(70 * hg), gg = (int)(22 * hg), gb = (int)(34 * hg);
+        for (int x = 0; x < pw; x++) put(x, y, 24 - 14 * t / 255 + gr, 10 - 5 * t / 255 + gg, 30 - 16 * t / 255 + gb, 238); }
+    { double mx = pw - fs * 2.4, my = fs * 1.6, R = ph * 0.55; int mr = std::max(5, fs * 9 / 10);                                                          // the red moon (in the title band) and its haze
+      for (int y = 0; y < ph; y++) for (int x = 0; x < pw; x++) { double dx = x - mx, dy = (y - my) * 0.9, d = std::sqrt(dx * dx + dy * dy); if (d < R) { double f = 1.0 - d / R; over(x, y, 170, 34, 30, (int)(f * f * 100)); } }
+      for (int y = (int)my - mr; y <= (int)my + mr; y++) for (int x = (int)mx - mr; x <= (int)mx + mr; x++) { double dx = x - mx, dy = y - my; if (dx * dx + dy * dy <= (double)mr * mr) over(x, y, 214, 56, 44, 190); } }
+    { unsigned seed = 12345; auto rnd = [&]() { seed = seed * 1103515245u + 12345u; return (seed >> 16) & 0x7fff; };                                               // the street of houses along the bottom
+      int x = 0; const int ground = ph;
+      while (x < pw) {
+          int hw = std::max(14, pw / 12 + (int)(rnd() % std::max(1, pw / 14))), hh = skyh * 30 / 100 + (int)(rnd() % std::max(1, skyh * 35 / 100)); bool roof = (rnd() % 3) != 0; int top = ground - hh;
+          for (int xx = x; xx < std::min(pw, x + hw); xx++) {
+              int rt = top; if (roof) { int mid = x + hw / 2, dxm = std::abs(xx - mid); rt = top - std::min(skyh / 4, std::max(0, (hw / 2 - dxm) * 9 / 10)); }
+              for (int yy = std::max(0, rt); yy < ground; yy++) over(xx, yy, 9, 5, 12, 255);
+          }
+          int ww = std::max(2, fs / 6), wh = std::max(3, fs / 4);
+          for (int wy = top + wh; wy + wh < ground - 2; wy += wh * 2) for (int wx = x + ww * 2; wx + ww < x + hw - ww; wx += ww * 3) if ((rnd() % 100) < 38) for (int yy = 0; yy < wh; yy++) for (int xx = 0; xx < ww; xx++) over(wx + xx, wy + yy, 255, 190, 92, 175);
+          x += hw + 1 + (int)(rnd() % 4);
+      } }
+    const int BR = 150, BG = 52, BB = 50;                                                                                                                           // dark red border like the launcher's buttons
+    for (int t = 0; t < 2; t++) for (int x = 0; x < pw; x++) { put(x, t, BR, BG, BB, 255); put(x, ph - 1 - t, BR, BG, BB, 255); }
+    for (int t = 0; t < 2; t++) for (int y = 0; y < ph; y++) { put(t, y, BR, BG, BB, 255); put(pw - 1 - t, y, BR, BG, BB, 255); }
+    for (int x = 4; x < pw - 4; x++) { over(x, 4, 90, 30, 34, 200); over(x, ph - 5, 90, 30, 34, 200); }
+    for (int y = 4; y < ph - 4; y++) { over(4, y, 90, 30, 34, 200); over(pw - 5, y, 90, 30, 34, 200); }
     int sel = g_sel[g_scr]; if (sel >= n) sel = n - 1;
     int y0 = pad + titleh;
-    for (int r = 0; r < n; r++) if (r == sel) for (int y = y0 + r * rowh; y < y0 + (r + 1) * rowh - 2; y++) for (int x = pad / 2; x < pw - pad / 2; x++) put(x, y, 70, 56, 10, 240);
+    for (int r = 0; r < n; r++) if (r == sel) {                                                                                                                      // the chosen row: blood red with a bright edge, like a hot launcher button
+        int ya = y0 + r * rowh, yb = y0 + (r + 1) * rowh - 2;
+        for (int y = ya; y < yb; y++) for (int x = pad / 2; x < pw - pad / 2; x++) put(x, y, 74, 14, 24, 238);
+        for (int x = pad / 2; x < pw - pad / 2; x++) { put(x, ya, 236, 96, 80, 255); put(x, yb - 1, 236, 96, 80, 255); }
+        for (int y = ya; y < yb; y++) { put(pad / 2, y, 236, 96, 80, 255); put(pw - pad / 2 - 1, y, 236, 96, 80, 255); }
+    }
     // text
     auto draw = [&](HFONT f, const std::string& s, int x, int y, int w, int h, UINT fl, COLORREF col) { SelectObject(dc, f); SetTextColor(dc, col); RECT rc = { x, y, x + w, y + h }; DrawTextA(dc, s.c_str(), (int)s.size(), &rc, fl | DT_NOPREFIX | DT_SINGLELINE | DT_VCENTER); };
-    draw(ft, title, 0, pad / 2, pw, titleh, DT_CENTER, GOLD);
+    draw(ft, title, 2, pad / 2 + 2, pw, titleh, DT_CENTER, RGB(120, 20, 22));      // the launcher's title look: dark red shadow, cream letters
+    draw(ft, title, 0, pad / 2, pw, titleh, DT_CENTER, RGB(238, 214, 196));
     for (int r = 0; r < n; r++) {
-        const Row& rw = rows[r]; bool s = r == sel; COLORREF col = !rw.enabled ? RGB(120, 125, 135) : (s ? GOLD : WHITE);
+        const Row& rw = rows[r]; bool s = r == sel; COLORREF col = !rw.enabled ? DIM : (s ? GOLD : WHITE);
         draw(fi, rw.label, pad, y0 + r * rowh, pw - 2 * pad, rowh - 2, DT_LEFT, col);
         if (!rw.value.empty()) { std::string v = (rw.arrows && s) ? "<  " + rw.value + "  >" : rw.value; draw(fi, v, pad, y0 + r * rowh, pw - 2 * pad, rowh - 2, DT_RIGHT, col); }
     }
     int ny = y0 + n * rowh + fs / 2;
     for (auto& nt : notes) { draw(fsm, nt.first, pad, ny, pw - 2 * pad, fs * 10 / 8, DT_LEFT, nt.second); ny += fs * 10 / 8; }
-    draw(fsm, hint, 0, ph - hinth, pw, hinth - fs / 4, DT_CENTER, GREY);
+    draw(fsm, hint, 0, ph - hinth - skyh, pw, hinth - fs / 4, DT_CENTER, GREY);
     GdiFlush();
     const uint32_t* tp = (const uint32_t*)bits;
     for (size_t i = 0; i < (size_t)pw * ph; i++) {

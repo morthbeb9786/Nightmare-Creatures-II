@@ -1,5 +1,5 @@
-// display.cpp: a plain window that shows each finished frame. On Windows it is a normal window; elsewhere (testing) the
-// frames named in NMCII_DUMP (a comma list of frame numbers) are written as .ppm files into the current folder.
+// display.cpp: a plain window that shows each finished frame. On Windows it is a normal window; elsewhere (testing) it only
+// saves screenshots (F12).
 #include "display.h"
 #include "gpu.h"
 #include <cstdio>
@@ -7,12 +7,10 @@
 #include <cstring>
 #include <vector>
 #include <string>
-volatile int g_shot_n = 0;        // number of the screenshot just saved (the per-draw texture dump goes with it)
-volatile int g_shotlog = 0;       // 2 = log every draw of the frame that follows a screenshot (see d3d_dev.inc)
 static bool shot_requested();     // F12 pressed since the last frame (works even while another window has focus)
 // F12 saves the frame being shown as a .bmp in screenshots\ (24-bit, opens in any viewer)
 static void save_shot(const uint8_t* px, int pitch, int w, int h) {
-    static int n = 0; ++n; g_shot_n = n;
+    static int n = 0; ++n;
     char name[64]; snprintf(name, sizeof name, "screenshots/shot_%03d.bmp", n);
     std::string cmd;
     FILE* f = fopen(name, "wb");
@@ -32,23 +30,7 @@ static void save_shot(const uint8_t* px, int pitch, int w, int h) {
     fclose(f); fprintf(stderr, "[shot] saved %s\n", name);
 }
 static void dump_frame(const uint8_t* px, int pitch, int w, int h) {
-    if (g_shotlog == 2) g_shotlog = 0;
-    { static long at = getenv("NMCII_SHOTAT") ? atol(getenv("NMCII_SHOTAT")) : -1; static long fr = 0; if (at >= 0 && ++fr == at) { save_shot(px, pitch, w, h); g_shotlog = 2; } }
-    if (shot_requested()) { save_shot(px, pitch, w, h); g_shotlog = 2; }
-    static long frame = 0; frame++;
-    const char* e = getenv("NMCII_DUMP"); if (!e) return;
-    std::string s = std::string(",") + e + ",";
-    if (s.find("," + std::to_string(frame) + ",") == std::string::npos) return;
-    const char* dir = getenv("NMCII_DUMP_DIR");
-    std::string name = std::string(dir ? dir : ".") + "/frame" + std::to_string(frame) + ".ppm";
-    FILE* f = fopen(name.c_str(), "wb"); if (!f) return;
-    fprintf(f, "P6\n%d %d\n255\n", w, h);
-    for (int y = 0; y < h; y++) for (int x = 0; x < w; x++) {
-        uint16_t v = ((const uint16_t*)(px + y * pitch))[x];
-        uint8_t rgb[3] = { (uint8_t)(((v >> 11) & 31) * 255 / 31), (uint8_t)(((v >> 5) & 63) * 255 / 63), (uint8_t)((v & 31) * 255 / 31) };
-        fwrite(rgb, 1, 3, f);
-    }
-    fclose(f);
+    if (shot_requested()) save_shot(px, pitch, w, h);
 }
 void display_window(const uint8_t* px, int pitch, int w, int h);
 void display_present(const uint8_t* px, int pitch, int w, int h) { dump_frame(px, pitch, w, h); display_window(px, pitch, w, h); }
@@ -137,15 +119,12 @@ static void fps_tick() {     // once a second: window title and the [perf] line
     }
 }
 void display_present_gpu() {
-    if (g_shotlog == 2) g_shotlog = 0;
     gpu_end_frame();
     bool shot = shot_requested();
-    { static long at = getenv("NMCII_SHOTAT") ? atol(getenv("NMCII_SHOTAT")) : -1; static long fr = 0; if (at >= 0 && ++fr == at) shot = true; }
     if (shot) {
-        static int n = 0; ++n; g_shot_n = n; char name[64]; snprintf(name, sizeof name, "screenshots/shot_%03d.bmp", n);
+        static int n = 0; ++n; char name[64]; snprintf(name, sizeof name, "screenshots/shot_%03d.bmp", n);
         if (!gpu_save_screenshot(name)) { system("mkdir screenshots 2>nul"); if (!gpu_save_screenshot(name)) fprintf(stderr, "[shot] cannot write %s\n", name); else fprintf(stderr, "[shot] saved %s\n", name); }
         else fprintf(stderr, "[shot] saved %s\n", name);
-        g_shotlog = 2;
     }
     fps_tick();
 }
@@ -165,14 +144,6 @@ void display_window(const uint8_t* px, int pitch, int w, int h) {
     fps_tick();
 }
 static bool shot_requested() { return (GetAsyncKeyState(VK_F12) & 1) != 0; }
-bool ghost_key_pressed() { return (GetAsyncKeyState(VK_F6) & 1) != 0; }
-bool display_key_edge(int fkey) {      // true once per key press (polled every frame; beeps so you know it registered)
-    static bool prev[13] = {};
-    bool down = (GetAsyncKeyState(VK_F1 + fkey - 1) & 0x8000) != 0, edge = down && !prev[fkey];
-    prev[fkey] = down;
-    if (edge) Beep(fkey == 9 ? 1000 : 600, 60);
-    return edge;
-}
 // ---- in-game menu helpers ----
 bool display_have_focus() { return g_hwnd && GetForegroundWindow() == g_hwnd; }
 bool display_key_down(int vk) { return display_have_focus() && (GetAsyncKeyState(vk) & 0x8000) != 0; }
@@ -192,13 +163,6 @@ void input_keys(uint8_t* dik) {
         { 0x4F, VK_NUMPAD1 }, { 0x50, VK_NUMPAD2 }, { 0x51, VK_NUMPAD3 }, { 0x52, VK_NUMPAD0 }, { 0x4E, VK_ADD }, { 0x4A, VK_SUBTRACT },
     };
     memset(dik, 0, 256);
-    if (const char* sq = getenv("NMCII_KEYSEQ")) {   // scripted test input ("start_flip:dik:hold_flips,..."), also used to test the Windows build under Wine
-        extern uint64_t g_flips;
-        long now = (long)g_flips; const char* q = sq; long st, hd; unsigned kk; int n;
-        static long polls[64]; int ei = 0;
-        while (sscanf(q, "%ld:%x:%ld%n", &st, &kk, &hd, &n) == 3) { if (now >= st && now < st + hd && kk < 256 && ei < 64 && polls[ei]++ < 3000) dik[kk] = 0x80; ei++; q += n; if (*q == ',') q++; else break; }
-        return;
-    }
     if (!g_hwnd || GetForegroundWindow() != g_hwnd) return;
     for (auto& m : map) if (GetAsyncKeyState(m.vk) & 0x8000) dik[m.dik] = 0x80;
     static const uint8_t letters[26] = { 0x1E, 0x30, 0x2E, 0x20, 0x12, 0x21, 0x22, 0x23, 0x17, 0x24, 0x25, 0x26, 0x32, 0x31, 0x18, 0x19, 0x10, 0x13, 0x1F, 0x14, 0x16, 0x2F, 0x11, 0x2D, 0x15, 0x2C };
@@ -208,7 +172,6 @@ void input_keys(uint8_t* dik) {
 }
 #else
 static bool shot_requested() { return false; }
-bool display_key_edge(int) { return false; }
 bool display_have_focus() { return false; }
 bool display_key_down(int) { return false; }
 bool display_key_pressed_since(int) { return false; }
