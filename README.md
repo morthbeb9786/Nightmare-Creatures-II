@@ -1,6 +1,6 @@
-# NMCII: a static recompilation for Windows
+# Nightmare Creatures II: a static recompilation for Windows
 
-A static recompiler and native Windows runtime for one specific Dreamcast game (see "Supported game" below). It translates the original SH-4 game code into C++ **on your own PC,
+A static recompiler and native Windows runtime for Dreamcast; Nightmare Creatures II. It translates the original SH-4 game code into C++ **on your own PC,
 from your own copy of the game**, and runs it with its own DirectDraw / Direct3D layer, DirectSound audio, movie playback and keyboard / controller input.
 
 **This repository contains no game data and no game artwork.** You need a legally obtained copy of the game as a disc image you own. The translated game code is created on your PC and is never part
