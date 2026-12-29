@@ -26,6 +26,7 @@ struct PadCfg {
 };
 static PadCfg g_cfg;
 static std::atomic<uint32_t> g_pad{0};
+static std::atomic<bool> g_shot_latch{false};   // the controller screenshot button was pressed (cleared by pad_shot_edge)
 static std::atomic<uint32_t> g_menu_state{0}, g_menu_latch{0};   // controller buttons for the in-game menu (bit 0 View/Back, 1 A, 2 B, 3 Start, 4 up, 5 down, 6 left, 7 right); latch = pressed since last read
 static std::once_flag g_once;
 // Rumble: the game thread sets a request, the controller thread (which owns SDL) carries it out.
@@ -159,6 +160,13 @@ static void pad_thread() {
             }
             uint32_t old = g_menu_state.exchange(ms); g_menu_latch |= ms & ~old;
         }
+        {   // the screenshot button: Share on an Xbox Series pad, Capture on a Switch Pro pad, the microphone button or the touchpad press on a PlayStation pad
+            bool shot = false;
+            for (int i = 0; i < np; i++) { void* gc = pads[i].gc; if (s.Button(gc, 15) != 0 || s.Button(gc, 20) != 0) shot = true; }
+            static bool shot_prev = false;
+            if (shot && !shot_prev) g_shot_latch = true;
+            shot_prev = shot;
+        }
         g_pad = m;
         std::this_thread::sleep_for(std::chrono::milliseconds(4));
     }
@@ -207,3 +215,4 @@ void pad_pulse(uint16_t low, uint16_t high, uint32_t ms) {
 
 uint32_t pad_menu_state() { pad_init(); return g_menu_state.load(); }
 uint32_t pad_menu_edges() { pad_init(); return g_menu_latch.exchange(0); }
+bool pad_shot_edge() { pad_init(); return g_shot_latch.exchange(false); }

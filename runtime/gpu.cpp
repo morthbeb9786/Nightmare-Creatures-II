@@ -674,6 +674,17 @@ void gpu_end_frame() {
         D3D11_MAPPED_SUBRESOURCE ms;
         if (SUCCEEDED(cx->Map(rn.vb, 0, D3D11_MAP_WRITE_DISCARD, 0, &ms))) { memcpy(ms.pData, rn.verts.data(), rn.verts.size() * sizeof(GV)); cx->Unmap(rn.vb, 0); }
     }
+    {   // The Dreamcast draws opaque things first and the glowing (additive) ones last, whatever order the game sent them in. Additive draws do not write depth,
+        // so one sent before the walls would be painted over by them (a pickup's fireball, the glint on a weapon). Between two clears, put them at the end.
+        auto additive = [](const Cmd& c) { return c.kind == 0 && c.st.ablend && c.st.dstblend == 2; };
+        size_t i = 0, n = rn.cmds.size();
+        while (i < n) {
+            if (rn.cmds[i].kind != 0) { i++; continue; }
+            size_t j = i; while (j < n && rn.cmds[j].kind == 0) j++;
+            std::stable_partition(rn.cmds.begin() + i, rn.cmds.begin() + j, [&](const Cmd& c) { return !additive(c); });
+            i = j;
+        }
+    }
     uint64_t ndraw = draw_cmds(rn.cmds);
     for (auto& dt : g_dead_tex) { rel(dt.second); rel(dt.first); } g_dead_tex.clear();   // released textures: nothing recorded can use them any more
     rn.have_frame = true; rn.frame++;

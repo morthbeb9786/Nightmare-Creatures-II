@@ -2,9 +2,10 @@
 rem Make-Release.bat - puts the download together: release\NMCII-Setup\ and release\NMCII-Setup.zip.
 rem Run it in the x64 Native Tools Command Prompt for VS (it builds the Rust tools with cargo).
 rem The setup folder holds the launcher, the translator tools, the runtime SOURCE and a compiler. It holds nothing from the game.
-rem TOOLCHAIN and NINJA point at the compiler and ninja.exe you already use for the Mario release: change them if you moved them.
+rem TOOLCHAIN and NINJA point at the compiler and ninja.exe you already use for the Mario project: change them if you moved them.
 set "TOOLCHAIN=D:\Work\NSMBUD\recomp\nsmbud-recomp-m6\toolchain"
-set "NINJA=D:\Work\NSMBUD\recomp\nsmbud-recomp-m6\release\NSMBUD-Setup\tools\ninja.exe"
+set "NINJA=D:\Work\NSMBUD\recomp\nsmbud-recomp-m6\tools\ninja.exe"
+if not exist "%NINJA%" set "NINJA=D:\Work\NSMBUD\recomp\nsmbud-recomp-m6\release\NSMBUD-Setup\tools\ninja.exe"
 cd /d "%~dp0"
 if not exist Cargo.toml cd /d "%~dp0.."
 if exist patch.txt (set /p PATCH=<patch.txt) else set "PATCH=unknown"

@@ -5,6 +5,9 @@ rem The other bat files leave a variable called RC behind in this window; CMake 
 set "RC="
 cd /d "%~dp0"
 if not exist Cargo.toml cd /d "%~dp0.."
+set "PATCHNAME="
+if exist patch.txt set /p PATCHNAME=<patch.txt
+echo ==== Building patch %PATCHNAME% ====
 if exist work\build\nmcii_native.exe del /q work\build\nmcii_native.exe
 rem If the project folder was renamed or copied, the old build folder points at the old place: start it fresh.
 set "OLDROOT="

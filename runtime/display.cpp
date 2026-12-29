@@ -2,12 +2,17 @@
 // saves screenshots (F12).
 #include "display.h"
 #include "gpu.h"
+#include "pad.h"
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <vector>
 #include <string>
-static bool shot_requested();     // F12 pressed since the last frame (works even while another window has focus)
+void d3d_capture_arm();            // F9 (d3d_dev.inc): list the draws of the next frame in logs\capture_NNN
+static bool shot_requested();     // F12, the controller screenshot button or the menu entry, since the last frame (F12 works even while another window has focus)
+static std::atomic<bool> g_shot_flag{false};
+void display_request_screenshot() { g_shot_flag = true; }
 // F12 saves the frame being shown as a .bmp in screenshots\ (24-bit, opens in any viewer)
 static void save_shot(const uint8_t* px, int pitch, int w, int h) {
     static int n = 0; ++n;
@@ -38,6 +43,7 @@ void display_present(const uint8_t* px, int pitch, int w, int h) { dump_frame(px
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <thread>
+static void beep_short() { std::thread([] { Beep(880, 70); }).detach(); }   // a plain short beep (not the Windows sound scheme), off the game thread
 #include <mutex>
 #include <atomic>
 static std::vector<uint32_t> g_pix;
@@ -121,10 +127,17 @@ static void fps_tick() {     // once a second: window title and the [perf] line
 void display_present_gpu() {
     gpu_end_frame();
     bool shot = shot_requested();
+    {   // F9: the key state (not the "pressed since" bit, which input_keys uses up every frame when it passes F9 on to the game)
+        static bool f9_prev = false; bool f9 = (GetAsyncKeyState(VK_F9) & 0x8000) != 0;
+        if (f9 && !f9_prev) { d3d_capture_arm(); beep_short(); fprintf(stderr, "[capture] F9: capturing the next frame\n"); }
+        f9_prev = f9;
+    }
     if (shot) {
         static int n = 0; ++n; char name[64]; snprintf(name, sizeof name, "screenshots/shot_%03d.bmp", n);
-        if (!gpu_save_screenshot(name)) { system("mkdir screenshots 2>nul"); if (!gpu_save_screenshot(name)) fprintf(stderr, "[shot] cannot write %s\n", name); else fprintf(stderr, "[shot] saved %s\n", name); }
-        else fprintf(stderr, "[shot] saved %s\n", name);
+        bool ok = gpu_save_screenshot(name);
+        if (!ok) { system("mkdir screenshots 2>nul"); ok = gpu_save_screenshot(name); }
+        if (ok) { fprintf(stderr, "[shot] saved %s\n", name); pad_pulse(0x3000, 0x3000, 90); beep_short(); }   // a short buzz on the controller (only with rumble on) so you know it worked
+        else fprintf(stderr, "[shot] cannot write %s\n", name);
     }
     fps_tick();
 }
@@ -143,7 +156,7 @@ void display_window(const uint8_t* px, int pitch, int w, int h) {
     else InvalidateRect(g_hwnd, nullptr, FALSE);
     fps_tick();
 }
-static bool shot_requested() { return (GetAsyncKeyState(VK_F12) & 1) != 0; }
+static bool shot_requested() { bool f12 = (GetAsyncKeyState(VK_F12) & 1) != 0; bool pad = pad_shot_edge(); bool flag = g_shot_flag.exchange(false); return f12 || pad || flag; }
 // ---- in-game menu helpers ----
 bool display_have_focus() { return g_hwnd && GetForegroundWindow() == g_hwnd; }
 bool display_key_down(int vk) { return display_have_focus() && (GetAsyncKeyState(vk) & 0x8000) != 0; }
@@ -171,7 +184,7 @@ void input_keys(uint8_t* dik) {
     for (int i = 0; i < 10; i++) if (GetAsyncKeyState(VK_F1 + i) & 0x8000) dik[0x3B + i] = 0x80;
 }
 #else
-static bool shot_requested() { return false; }
+static bool shot_requested() { return g_shot_flag.exchange(false); }
 bool display_have_focus() { return false; }
 bool display_key_down(int) { return false; }
 bool display_key_pressed_since(int) { return false; }

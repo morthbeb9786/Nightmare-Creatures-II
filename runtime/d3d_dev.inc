@@ -233,6 +233,84 @@ static void emit_tri(Dev* d, uint32_t fvf, const CV& a, const CV& b, const CV& c
     }
     for (int i = 1; i + 1 < k; i++) tri(rv[0], rv[i], rv[i + 1]);
 }
+// ---- developer capture (F9): the draws of the next frame, listed with their states, plus each texture and a wireframe overview, in logs\capture_NNN ----
+// It is only used to find out why something draws wrongly; nothing here changes how the game looks.
+static std::atomic<int> g_cap_arm{0}; static uint64_t g_cap_arm_flip = 0;
+static uint64_t g_cap_flip = ~0ull; static int g_cap_n = 0, g_cap_ns = 0, g_cap_tex_n = 0;
+static FILE* g_cap_f = nullptr; static std::vector<uint8_t> g_cap_over; static std::set<const void*> g_cap_tex;
+void d3d_capture_arm() { g_cap_arm_flip = g_flips; g_cap_arm = 1; }
+static void cap_bmp(const char* nm, const uint8_t* bgr, int W, int H) {
+    FILE* f = fopen(nm, "wb"); if (!f) return; const int rowb = (W * 3 + 3) & ~3; uint32_t size = 54 + rowb * H; uint8_t hd[54] = { 'B', 'M' };
+    memcpy(hd + 2, &size, 4); uint32_t off = 54; memcpy(hd + 10, &off, 4); uint32_t ih = 40; memcpy(hd + 14, &ih, 4);
+    int32_t BW = W, BH = H; memcpy(hd + 18, &BW, 4); memcpy(hd + 22, &BH, 4); hd[26] = 1; hd[28] = 24; fwrite(hd, 1, 54, f);
+    std::vector<uint8_t> row(rowb, 0);
+    for (int y = H - 1; y >= 0; y--) { memcpy(row.data(), bgr + (size_t)y * W * 3, (size_t)W * 3); fwrite(row.data(), 1, rowb, f); }
+    fclose(f);
+}
+static void cap_finish() {
+    if (!g_cap_f) { g_cap_flip = ~0ull; return; }
+    fclose(g_cap_f); g_cap_f = nullptr;
+    char nm[200]; snprintf(nm, sizeof nm, "logs/capture_%03d/overview.bmp", g_cap_n); cap_bmp(nm, g_cap_over.data(), 640, 480);
+    fprintf(stderr, "[capture] saved logs\\capture_%03d (%d draws)\n", g_cap_n, g_cap_ns);
+    g_cap_flip = ~0ull;
+}
+static void cap_begin() {
+    std::error_code ec; int n = 1; char dir[200];
+    for (;; n++) { snprintf(dir, sizeof dir, "logs/capture_%03d", n); if (!std::filesystem::exists(dir, ec)) break; if (n > 999) return; }
+    std::filesystem::create_directories(dir, ec);
+    g_cap_n = n; g_cap_ns = 0; g_cap_tex_n = 0; g_cap_tex.clear(); g_cap_over.assign(640 * 480 * 3, 0);
+    char nm[220]; snprintf(nm, sizeof nm, "%s/draws.txt", dir); g_cap_f = fopen(nm, "w");
+    if (g_cap_f) fprintf(g_cap_f, "capture %d: the draws of flip %llu, in the order the game made them\n(type 4 = triangle list, 5 = strip, 6 = fan; anything else is not drawn by us yet; colour = the line colour of that draw in overview.bmp)\n\n", n, (unsigned long long)g_flips);
+    g_cap_flip = g_flips;
+}
+static void cap_tex(Dev* d, int ns) {
+    if (!d->tex || g_cap_tex_n >= 60 || !g_cap_tex.insert(d->tex).second) return;
+    g_cap_tex_n++;
+    const auto* t = d->tex; const int W = (int)t->w, H = (int)t->h; if (W <= 0 || H <= 0 || W > 2048 || H > 2048) return;
+    int step = 1; while (W / step > 512 || H / step > 512) step++;
+    const int ow = W / step, oh = H / step; if (ow < 1 || oh < 1) return;
+    std::vector<uint8_t> px((size_t)ow * oh * 3);
+    const bool vqd = (t->pf[1] & 0x80) != 0; auto spr = [](uint32_t v) { uint32_t r = 0; for (int b = 0; b < 10; b++) r |= ((v >> b) & 1) << (2 * b); return r; };
+    for (int oy = 0; oy < oh; oy++) for (int ox = 0; ox < ow; ox++) {
+        const int x = ox * step, y = oy * step; uint16_t p;
+        if (vqd) { const uint8_t* base = G + t->mem; uint32_t m = (spr(x >> 1) << 1) | spr(y >> 1); uint32_t idx = base[2048 + m]; p = *(const uint16_t*)(base + idx * 8 + (((x & 1) << 1) | (y & 1)) * 2); }
+        else p = *(const uint16_t*)(G + t->mem + y * t->pitch + x * 2);
+        int r, g, b, a = 255;
+        if (t->pf[4] == 0xf800) { r = (p >> 11) * 255 / 31; g = ((p >> 5) & 63) * 255 / 63; b = (p & 31) * 255 / 31; }
+        else if (t->pf[4] == 0xf00) { a = ((p >> 12) & 15) * 17; r = ((p >> 8) & 15) * 17; g = ((p >> 4) & 15) * 17; b = (p & 15) * 17; }
+        else { a = (p >> 15) ? 255 : 0; r = ((p >> 10) & 31) * 255 / 31; g = ((p >> 5) & 31) * 255 / 31; b = (p & 31) * 255 / 31; }
+        r = (r * a + 200 * (255 - a)) / 255; g = (g * a) / 255; b = (b * a + 200 * (255 - a)) / 255;     // transparent parts show as magenta
+        uint8_t* o = &px[((size_t)oy * ow + ox) * 3]; o[0] = (uint8_t)b; o[1] = (uint8_t)g; o[2] = (uint8_t)r;
+    }
+    char nm[200]; snprintf(nm, sizeof nm, "logs/capture_%03d/tex_draw%03d.bmp", g_cap_n, ns); cap_bmp(nm, px.data(), ow, oh);
+}
+static void cap_draw(Dev* d, uint32_t type, uint32_t fvf, uint32_t n, const std::vector<CV>& cv, bool skipped) {
+    if (!g_cap_f || g_cap_ns >= 900) return;
+    const int ns = ++g_cap_ns;
+    static const uint8_t pal[12][3] = { {255,60,60},{60,255,60},{80,120,255},{255,255,60},{60,255,255},{255,60,255},{255,160,40},{255,255,255},{170,90,255},{160,255,80},{255,140,190},{150,150,150} };
+    static const char* pn[12] = { "red","green","blue","yellow","cyan","magenta","orange","white","purple","lime","pink","grey" };
+    float x0 = 1e9f, y0 = 1e9f, x1 = -1e9f, y1 = -1e9f, u0 = 1e9f, v0 = 1e9f, u1 = -1e9f, v1 = -1e9f;
+    for (auto& v : cv) { x0 = std::min(x0, v.x); y0 = std::min(y0, v.y); x1 = std::max(x1, v.x); y1 = std::max(y1, v.y); u0 = std::min(u0, v.u); v0 = std::min(v0, v.v); u1 = std::max(u1, v.u); v1 = std::max(v1, v.v); }
+    const RState& r = d->rs;
+    fprintf(g_cap_f, "#%d %s type=%u fvf=%x n=%u box=(%.0f,%.0f)-(%.0f,%.0f) uv=(%.2f,%.2f)-(%.2f,%.2f) col0=%08x rhw0=%.4f colour=%s tex=", ns, skipped ? "[SKIPPED]" : (type >= 4 && type <= 6 ? "" : "[NOT DRAWN]"), type, fvf, n, x0, y0, x1, y1, u0, v0, u1, v1, n ? cv[0].col : 0u, n ? cv[0].w : 0.f, pn[(ns - 1) % 12]);
+    if (d->tex) fprintf(g_cap_f, "%ux%u pf1=%x pf4=%x", d->tex->w, d->tex->h, d->tex->pf[1], d->tex->pf[4]); else fprintf(g_cap_f, "none");
+    fprintf(g_cap_f, " | ablend=%d src=%d dst=%d atest=%d aref=%d afunc=%d z=%d zw=%d zf=%d cull=%d colorop=%d carg=%d,%d alphaop=%d aarg=%d,%d tfactor=%08x addr=%d\n",
+            (int)r.ablend, (int)r.srcblend, (int)r.dstblend, (int)r.atest, (int)r.aref, (int)r.afunc, (int)r.zenable, (int)r.zwrite, (int)r.zfunc, (int)r.cull, (int)r.colorop, (int)r.colorarg1, (int)r.colorarg2, (int)r.alphaop, (int)r.alphaarg1, (int)r.alphaarg2, (unsigned)r.tfactor, (int)r.addr);
+    cap_tex(d, ns);
+    if (ns <= 400 && cv.size() >= 3 && type >= 4 && type <= 6) {         // wireframe of the draw into the overview, in its own colour
+        const uint8_t* c = pal[(ns - 1) % 12];
+        auto line = [&](float ax, float ay, float bx, float by) {
+            if (!(fabsf(ax) < 6000 && fabsf(ay) < 6000 && fabsf(bx) < 6000 && fabsf(by) < 6000)) return;
+            int steps = (int)std::max(fabsf(bx - ax), fabsf(by - ay)); if (steps > 4000) return; if (steps < 1) steps = 1;
+            for (int i = 0; i <= steps; i++) { float t = (float)i / steps; int x = (int)(ax + (bx - ax) * t), y = (int)(ay + (by - ay) * t);
+                if (x >= 0 && x < 640 && y >= 0 && y < 480) { uint8_t* p = &g_cap_over[((size_t)y * 640 + x) * 3]; p[0] = c[2]; p[1] = c[1]; p[2] = c[0]; } }
+        };
+        auto tri3 = [&](size_t a, size_t b, size_t e) { line(cv[a].x, cv[a].y, cv[b].x, cv[b].y); line(cv[b].x, cv[b].y, cv[e].x, cv[e].y); line(cv[e].x, cv[e].y, cv[a].x, cv[a].y); };
+        if (type == 4) for (size_t i = 0; i + 2 < cv.size(); i += 3) tri3(i, i + 1, i + 2);
+        else if (type == 5) for (size_t i = 0; i + 2 < cv.size(); i++) tri3(i, i + 1, i + 2);
+        else for (size_t i = 1; i + 1 < cv.size(); i++) tri3(0, i, i + 1);
+    }
+}
 static void draw_prim(Dev* d, uint32_t type, uint32_t fvf, uint32_t verts, const uint32_t* idx, uint32_t n) {
     if (!d || !d->rt) return;
     d->draws++; g_dbg_draws++;
@@ -255,6 +333,9 @@ static void draw_prim(Dev* d, uint32_t type, uint32_t fvf, uint32_t verts, const
     default: break;                                    // points and lines are not drawn yet
     }
     if (ghost) d->rs = saved_rs;
+    if (g_cap_arm.load() && g_flips > g_cap_arm_flip) { g_cap_arm = 0; cap_begin(); }
+    if (g_cap_flip != ~0ull && g_flips != g_cap_flip) cap_finish();
+    if (g_cap_flip == g_flips) cap_draw(d, type, fvf, n, cv, skipdraw);
 }
 struct PerfScope { std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now(); uint32_t n; PerfScope(uint32_t v) : n(v) {} ~PerfScope() { g_perf_draw_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(); g_perf_draws++; g_perf_verts += n; } };
 static void dev_DrawPrimitive(Cpu& c) { PerfScope ps(STACKARG(0)); draw_prim(g_dev, ARG(1), ARG(2), ARG(3), nullptr, STACKARG(0)); RET(0); }

@@ -100,8 +100,9 @@ void render_menu(int cw, int ch) {
     // the launcher's palette: warm cream text, dark red borders, a blood-red highlight, amber window light
     const COLORREF WHITE = RGB(244, 226, 214), GOLD = RGB(255, 204, 130), GREY = RGB(176, 146, 138), WARN = RGB(255, 130, 110), DIM = RGB(110, 96, 100);
     if (g_scr == S_MAIN) {
-        title = "PAUSED"; rows = { { "Return to Game", "" }, { "Options", "" }, { "Exit Game", "" } };
+        title = "PAUSED"; rows = { { "Return to Game", "" }, { "Options", "" }, { "Take Screenshot", "" }, { "Exit Game", "" } };
         hint = "Up / Down: choose     Enter or A: accept     Esc or View: return to game";
+        notes.push_back({ "Screenshots go to the screenshots folder. F12, or the Share button on your controller, takes one any time.", GREY });
     } else if (g_scr == S_EXIT) {
         title = "EXIT THE GAME?"; rows = { { "No, keep playing", "" }, { "Yes, exit", "" } };
         hint = "Up / Down: choose     Enter or A: accept     Esc or B: back";
@@ -233,13 +234,13 @@ void menu_run() {
         bool ok = edge(bok, K(VK_RETURN) || K(VK_SPACE) || (ps & (2 | 8)) || (pe & (2 | 8)), false);
         bool bk = edge(bbk, K(VK_ESCAPE) || (ps & (1 | 4)) || (pe & (1 | 4)), false);
         if (!(up || dn || lf || rt || ok || bk)) continue;
-        std::vector<Row> rows; int n = g_scr == S_MAIN ? 3 : g_scr == S_EXIT ? 2 : O_COUNT; int& sel = g_sel[g_scr];
+        std::vector<Row> rows; int n = g_scr == S_MAIN ? 4 : g_scr == S_EXIT ? 2 : O_COUNT; int& sel = g_sel[g_scr];
         if (up) { sel = (sel + n - 1) % n; if (g_scr == S_OPT) { int tries = 0; options_rows(rows); while (!rows[sel].enabled && rows[sel].value.size() && tries++ < n) sel = (sel + n - 1) % n; } }
         if (dn) { sel = (sel + 1) % n; if (g_scr == S_OPT) { int tries = 0; options_rows(rows); while (!rows[sel].enabled && rows[sel].value.size() && tries++ < n) sel = (sel + 1) % n; } }
         g_dirty = true;
         if (g_scr == S_MAIN) {
             if (bk) close = true;
-            else if (ok) { if (sel == 0) close = true; else if (sel == 1) { g_scr = S_OPT; g_sel[S_OPT] = 0; } else { g_scr = S_EXIT; g_sel[S_EXIT] = 0; } }
+            else if (ok) { if (sel == 0) close = true; else if (sel == 1) { g_scr = S_OPT; g_sel[S_OPT] = 0; } else if (sel == 2) { display_request_screenshot(); close = true; } else { g_scr = S_EXIT; g_sel[S_EXIT] = 0; } }
         } else if (g_scr == S_EXIT) {
             if (bk) g_scr = S_MAIN;
             else if (ok) { if (sel == 0) g_scr = S_MAIN; else { fprintf(stderr, "[menu] exit requested\n"); fflush(stderr); ExitProcess(0); } }

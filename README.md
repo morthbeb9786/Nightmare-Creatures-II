@@ -1,6 +1,6 @@
-# Nightmare Creatures II: a static recompilation for Windows
+# NMCII: a static recompilation for Windows
 
-A static recompiler and native Windows runtime for one specific Dreamcast game; Nightmare Creatures II. It translates the original SH-4 game code into C++ **on your own PC,
+A static recompiler and native Windows runtime for one specific Dreamcast game (see "Supported game" below). It translates the original SH-4 game code into C++ **on your own PC,
 from your own copy of the game**, and runs it with its own DirectDraw / Direct3D layer, DirectSound audio, movie playback and keyboard / controller input.
 
 **This repository contains no game data and no game artwork.** You need a legally obtained copy of the game as a disc image you own. The translated game code is created on your PC and is never part
@@ -14,7 +14,7 @@ Nightmare Creatures II, the Dreamcast version (a Windows CE game built with the 
 
 ## Status
 
-Version **0.7.0**. Movies, menus, sound (including the CD audio tracks), controller rumble, saving and loading all work, and level 1 plays. Expect bugs; reports with the contents of the `logs` folder are very welcome.
+Version **0.7.1**. Movies, menus, sound (including the CD audio tracks), controller rumble, saving and loading all work, and level 1 plays. Expect bugs; reports with the contents of the `logs` folder are very welcome.
 
 ## For players
 
@@ -22,8 +22,8 @@ Version **0.7.0**. Movies, menus, sound (including the CD audio tracks), control
 2. Choose the folder that holds your game disc image, then press Install. The game is built for your PC.
 3. When it finishes there is a desktop shortcut. Everything is kept in one folder, `NMCII`: the game, `save`, `logs`, `screenshots`. The install also copies the CD sound tracks from your own disc into `game\cdaudio` (about 230 MB) so the game can play them without the disc folder.
 
-In the game: **Esc** (or the **View** button on a controller) opens the menu: options (fullscreen, resolution, 30 or 60 fps, upscaling, anti-aliasing, rumble), return to game, exit.
-**F11** fullscreen, **F12** screenshot. The game was made for 30 fps; 30 is the default because the original game logic misbehaves at 60 in a few places (for example the pool ledge in level 1).
+In the game: **Esc** (or the **View** button on a controller) opens the menu: options (fullscreen, resolution, 30 or 60 fps, upscaling, anti-aliasing, rumble), take a screenshot, return to game, exit.
+**F11** fullscreen, **F12** screenshot (or the Share button on a controller, or **Take Screenshot** in the menu). The game was made for 30 fps; 30 is the default because the original game logic misbehaves at 60 in a few places (for example the pool ledge in level 1).
 Controls are listed in `input.cfg`, and display settings are saved in `display.cfg`.
 
 ## For developers
@@ -32,11 +32,13 @@ Controls are listed in `input.cfg`, and display settings are saved in `display.c
 - `runtime/` : the C++ runtime: Windows CE system layer, DirectDraw / Direct3D, DirectSound, movies, input, pause menu
 - `bat/` : build scripts, in the order `Unpack-Disc`, `Extract-CE`, `Survey-Code` (optional), `Lift-Code`, `Build-Native`, `Run-Native`
 
+- **F9** is a debug key for finding drawing faults: it lists every draw of the next frame (state, texture, screen box), the textures they use and a wireframe overview in `logs\capture_NNN`. Do not share those files: they hold game pictures.
+
 Needs: Rust, Visual Studio Build Tools (x64 Native Tools prompt), CMake, Ninja.
 
 ## Version History
 
-**Release 0.7.0.** Nightmare Creatures II, a Dreamcast game on Windows CE and the Dragon SDK, now runs as a native Windows program built from your own copy of the disc. The game is translated to C++ on your PC,
+**Release 0.7.1.** Nightmare Creatures II, a Dreamcast game on Windows CE and the Dragon SDK, now runs as a native Windows program built from your own copy of the disc. The game is translated to C++ on your PC,
 and nothing from the game is in this project. Movies, menus, sound and level 1 all play, and saving and loading work.
 
 1. **n1: setup.** Project set up, with a tool that unpacks the Dreamcast disc dump and one that opens the Windows CE image and extracts the game program.
@@ -57,8 +59,10 @@ and nothing from the game is in this project. Movies, menus, sound and level 1 a
 16. **n6: CD audio.** The game plays some of its sound (the opening scene and the enemy introductions) as CD audio tracks. The runtime now answers the game's CD drive commands and plays the tracks from your own disc. This fixed the sounds that were missing near the start of level 1. The install copies the disc's CD tracks into your NMCII folder (`game\cdaudio`); nothing from the disc is in this project.
 17. **n6: options.** A Rumble option (Enhanced, Game default or Off) in the in-game options, and the menu now matches the launcher's artwork.
 18. **n6: clean-up.** The developer tools are gone: the test keys, the memory trace and function profile, the timing log, and the dumps of sounds, textures and frames. The game now writes only `logs\run.log`, your saves and the screenshots you ask for (F12). If the game freezes inside its own code, the log says what it was doing.
+19. **n6: glowing things drawn last.** The game sends its glowing (additive) pictures before the walls, and the Dreamcast always draws them after everything solid. We now do the same. This brings back the burning ball in the pickups, the glint on the weapon and the gleam on the menu axe, which the walls had been painting over.
+20. **n6: screenshots.** F12 still takes a screenshot. So does the controller's Share button (Capture on a Switch pad, touchpad press on a PlayStation pad), and the pause menu has a Take Screenshot line. A short beep says it worked.
 
-Known issues: the axe gleam is missing in some later cases, 60 fps has the pool-ledge bug, and the game's other CD sounds (beyond the opening scenes) have not all been checked. Rarely the game can freeze (seen about twice in two full levels): close it and reload your save, and save often.
+Known issues: 60 fps has the pool-ledge bug, and the game's other CD sounds (beyond the opening scenes) have not all been checked. Rarely the game can freeze (seen about twice in two full levels): close it and reload your save, and save often.
 
 ## Legal
 

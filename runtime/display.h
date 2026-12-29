@@ -4,6 +4,7 @@
 void display_present(const uint8_t* rgb565, int pitch, int w, int h);
 void display_present_gpu();           // the GPU renderer finished drawing this frame: show it (and do screenshots, fps)
 void display_ensure_window();         // create the window now (it is otherwise created at the first software frame)
+void display_request_screenshot();      // take a screenshot of the next frame (the menu entry and the controller button use this; F12 does the same)
 void input_keys(uint8_t* dik256);   // DirectInput style keyboard state
 
 inline double g_perf_draw_ms = 0; inline unsigned long long g_perf_draws = 0, g_perf_verts = 0;   // per-second perf line (shown by display.cpp)

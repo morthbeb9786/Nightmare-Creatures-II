@@ -48,7 +48,7 @@ INCBIN(art_bat2, "art/bat2.png")
 INCBIN(art_overlay, "art/overlay.png")
 
 static const wchar_t* LAUNCHER_VERSION = L"n6 launcher6";     // shown top left: change it with each launcher patch
-static const wchar_t* GAME_VERSION = L"0.7.0";                 // the release number of the game build
+static const wchar_t* GAME_VERSION = L"0.7.1";                 // the release number of the game build
 static const int SW = 960, SH = 540;          // the window's picture area: the art is made at exactly this size
 enum { WM_LOGTEXT = WM_APP + 1, WM_STATUS, WM_FINISHED };
 
