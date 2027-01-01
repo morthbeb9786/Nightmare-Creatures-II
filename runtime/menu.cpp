@@ -1,5 +1,5 @@
-// menu.cpp: the in-game pause menu: Return to Game, Options (volume, display mode, window size, render resolution, anti-aliasing,
-// anisotropic filtering, texture filtering, upscaler, sharpness, frame rate, rumble) and Exit Game. Every change is applied at once and
+// menu.cpp: the in-game pause menu: Return to Game, Volume, Options (display mode, window size, render resolution, anti-aliasing,
+// anisotropic filtering, texture filtering, upscaler, sharpness, frame rate, rumble) and Exit Game. (The screenshot line is gone from the menu: F12 and the controller's Share button still take one.) Every change is applied at once and
 // written to display.cfg. Our own code; the text is drawn with the Windows fonts into a picture that the Direct3D presenter shows over the game.
 #include "menu.h"
 #include "gpu.h"
@@ -35,7 +35,7 @@ const int kRenderH[] = { 720, 1080, 1440, 2160 };
 const int kWinH[] = { 720, 900, 1080, 1200, 1440, 1620 };
 const int kMsaa[] = { 1, 2, 4, 8 };
 const int kAniso[] = { 1, 2, 4, 8, 16 };
-enum Opt { O_VOLUME, O_MODE, O_WINSIZE, O_RENDER, O_AA, O_ANISO, O_TEXF, O_UPS, O_SHARP, O_FPS, O_RUMBLE, O_BACK, O_COUNT };
+enum Opt { O_MODE, O_WINSIZE, O_RENDER, O_AA, O_ANISO, O_TEXF, O_UPS, O_SHARP, O_FPS, O_RUMBLE, O_BACK, O_COUNT };
 
 template <size_t N> int idx_of(const int (&a)[N], int v) { int best = 0; for (size_t i = 0; i < N; i++) if (std::abs(a[i] - v) < std::abs(a[best] - v)) best = (int)i; return best; }
 
@@ -49,7 +49,6 @@ void options_rows(std::vector<Row>& rows) {
     const DispCfg& c = display_cfg();
     rows.assign(O_COUNT, Row());
     bool fs = c.fullscreen != 0;
-    rows[O_VOLUME] = { "Volume", fmt("%d%%", c.volume), true, true, c.volume };
     rows[O_MODE] = { "Display mode", fs ? "Fullscreen" : "Windowed", true, true };
     rows[O_WINSIZE] = { "Window size", fmt("%d x %d", c.win_h * 4 / 3, c.win_h), !fs, !fs };
     rows[O_RENDER] = { "Render resolution", c.render_h >= 2160 ? "2160p (4K)" : fmt("%dp", c.render_h), true, true };
@@ -65,10 +64,15 @@ void options_rows(std::vector<Row>& rows) {
 
 void log_change(const char* what) { fprintf(stderr, "[menu] %s (saved to display.cfg)\n", what); display_cfg_save(); }
 
+// the volume (top level of the menu): left / right in steps of 5; the mixer in com.cpp reads it every tick
+void adjust_volume(int dir) {
+    DispCfg& c = display_cfg_mut(); int nv = std::min(100, std::max(0, c.volume + dir * 5)); if (nv == c.volume) return;
+    c.volume = nv; log_change(fmt("volume: %d%%", nv).c_str()); g_dirty = true;
+}
+
 void adjust(int row, int dir) {
     DispCfg& c = display_cfg_mut();
     switch (row) {
-    case O_VOLUME: { int nv = std::min(100, std::max(0, c.volume + dir * 5)); if (nv == c.volume) break; c.volume = nv; log_change(fmt("volume: %d%%", nv).c_str()); break; }   // the mixer in com.cpp reads it every tick
     case O_MODE: { bool on = !(c.fullscreen != 0); c.fullscreen = on; display_set_fullscreen(on); log_change(on ? "display mode: fullscreen" : "display mode: windowed"); break; }
     case O_WINSIZE: { if (c.fullscreen) break; auto v = win_heights(); int i = 0; for (size_t k = 0; k < v.size(); k++) if (std::abs(v[k] - c.win_h) < std::abs(v[i] - c.win_h)) i = (int)k;
         i = std::min((int)v.size() - 1, std::max(0, i + dir)); c.win_h = v[i]; display_set_window_height(c.win_h); log_change(fmt("window height: %d", c.win_h).c_str()); break; }
@@ -102,9 +106,8 @@ void render_menu(int cw, int ch) {
     // the launcher's palette: warm cream text, dark red borders, a blood-red highlight, amber window light
     const COLORREF WHITE = RGB(244, 226, 214), GOLD = RGB(255, 204, 130), GREY = RGB(176, 146, 138), WARN = RGB(255, 130, 110), DIM = RGB(110, 96, 100);
     if (g_scr == S_MAIN) {
-        title = "PAUSED"; rows = { { "Return to Game", "" }, { "Options", "" }, { "Take Screenshot", "" }, { "Exit Game", "" } };
-        hint = "Up / Down: choose     Enter or A: accept     Esc or View: return to game";
-        notes.push_back({ "Screenshots go to the screenshots folder. F12, or the Share button on your controller, takes one any time.", GREY });
+        title = "PAUSED"; rows = { { "Return to Game", "" }, { "Volume", fmt("%d%%", cfg.volume), true, true, cfg.volume }, { "Options", "" }, { "Exit Game", "" } };
+        hint = "Up / Down: choose    Left / Right: volume    Enter or A: accept    Esc or View: return";
     } else if (g_scr == S_EXIT) {
         title = "EXIT THE GAME?"; rows = { { "No, keep playing", "" }, { "Yes, exit", "" } };
         hint = "Up / Down: choose     Enter or A: accept     Esc or B: back";
@@ -116,7 +119,6 @@ void render_menu(int cw, int ch) {
                                    notes.push_back({ "Go back to 30 fps if something looks wrong.", WARN }); }
         else notes.push_back({ "30 fps is how the game was made and is the recommended setting.", GREY });
         notes.push_back({ "Rumble: Enhanced adds combat feel; Game default is the original.", GREY });
-        notes.push_back({ "Volume changes in steps of 5; hold Left or Right to slide it.", GREY });
         notes.push_back({ "Changes apply at once and are saved to display.cfg.", GREY });
     }
     const int n = (int)rows.size();
@@ -252,13 +254,14 @@ void menu_run() {
         g_dirty = true;
         if (g_scr == S_MAIN) {
             if (bk) close = true;
-            else if (ok) { if (sel == 0) close = true; else if (sel == 1) { g_scr = S_OPT; g_sel[S_OPT] = 0; } else if (sel == 2) { display_request_screenshot(); close = true; } else { g_scr = S_EXIT; g_sel[S_EXIT] = 0; } }
+            else if (sel == 1 && (lf || rt)) adjust_volume(lf ? -1 : +1);                                       // the Volume row
+            else if (ok) { if (sel == 0) close = true; else if (sel == 2) { g_scr = S_OPT; g_sel[S_OPT] = 0; } else if (sel == 3) { g_scr = S_EXIT; g_sel[S_EXIT] = 0; } }
         } else if (g_scr == S_EXIT) {
             if (bk) g_scr = S_MAIN;
             else if (ok) { if (sel == 0) g_scr = S_MAIN; else { fprintf(stderr, "[menu] exit requested\n"); fflush(stderr); ExitProcess(0); } }
         } else {
-            if (bk) { g_scr = S_MAIN; g_sel[S_MAIN] = 1; }
-            else if (sel == O_BACK) { if (ok) { g_scr = S_MAIN; g_sel[S_MAIN] = 1; } }
+            if (bk) { g_scr = S_MAIN; g_sel[S_MAIN] = 2; }
+            else if (sel == O_BACK) { if (ok) { g_scr = S_MAIN; g_sel[S_MAIN] = 2; } }
             else if (lf) adjust(sel, -1);
             else if (rt) adjust(sel, +1);
             else if (ok) adjust(sel, +1);

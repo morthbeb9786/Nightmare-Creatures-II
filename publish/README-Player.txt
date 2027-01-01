@@ -36,9 +36,9 @@ UPDATING (from version 0.7.2)
 
 CONTROLS
   Keyboard and controllers work. The buttons are matched by position and can be changed: open input.cfg in the NMCII folder with Notepad.
-  Esc (or the View button on a controller) opens the menu: options (volume, fullscreen, resolution, 30 or 60 fps, upscaling, anti-aliasing, rumble), take a screenshot, return to the game, exit.
+  Esc (or the View button on a controller) opens the menu: volume (Left / Right on the top level), options (fullscreen, resolution, 30 or 60 fps, upscaling, anti-aliasing, rumble), return to the game, exit.
   F11 = fullscreen, F12 = save a picture (pictures go in the "screenshots" folder).
-  A controller's Share button (Capture on a Switch pad, touchpad press on a PlayStation pad) and the "Take Screenshot" line in the Esc menu do the same.
+  A controller's Share button (Capture on a Switch pad, touchpad press on a PlayStation pad) does the same.
   The game was made for 30 frames a second. 30 is the default, because at 60 the game's own logic misbehaves in a few places.
   Your display choices are saved in display.cfg next to the game; delete that file to go back to the defaults.
 

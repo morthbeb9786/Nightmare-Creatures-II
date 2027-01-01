@@ -16,7 +16,7 @@ Work planned after 0.7.2. Numbers are only for reference.
 ## Done in 0.7.2
 
 - Launcher updates: the launcher checks GitHub; the big button becomes UPDATE (download `NMCII-Update.zip`, put the files in place, rebuild) and is PLAY again when it finishes. "Update file..." for a zip downloaded by hand. The install keeps `NMCII\tools`; the desktop shortcut opens the launcher. `Make-Update.bat` builds the zip.
-- Volume slider in the in-game options (master volume, saved in `display.cfg`).
+- Volume slider on the top level of the pause menu (master volume, saved in `display.cfg`). The Take Screenshot line is gone from the menu (F12 and the Share button remain).
 
 ## Done in 0.7.1
 
