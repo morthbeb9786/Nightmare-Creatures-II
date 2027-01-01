@@ -1,6 +1,6 @@
 # NMCII: to do
 
-Work planned after 0.7.1. Numbers are only for reference.
+Work planned after 0.7.2. Numbers are only for reference.
 
 ## Next
 
@@ -12,6 +12,11 @@ Work planned after 0.7.1. Numbers are only for reference.
 
 4. After each change: run `Make-Source.bat` and `Update-Git.bat`, then commit and push in GitHub Desktop.
 5. Keep the README version history and known issues up to date.
+
+## Done in 0.7.2
+
+- Launcher updates: the launcher checks GitHub; the big button becomes UPDATE (download `NMCII-Update.zip`, put the files in place, rebuild) and is PLAY again when it finishes. "Update file..." for a zip downloaded by hand. The install keeps `NMCII\tools`; the desktop shortcut opens the launcher. `Make-Update.bat` builds the zip.
+- Volume slider in the in-game options (master volume, saved in `display.cfg`).
 
 ## Done in 0.7.1
 

@@ -1,4 +1,4 @@
-// menu.cpp: the in-game pause menu: Return to Game, Options (display mode, window size, render resolution, anti-aliasing,
+// menu.cpp: the in-game pause menu: Return to Game, Options (volume, display mode, window size, render resolution, anti-aliasing,
 // anisotropic filtering, texture filtering, upscaler, sharpness, frame rate, rumble) and Exit Game. Every change is applied at once and
 // written to display.cfg. Our own code; the text is drawn with the Windows fonts into a picture that the Direct3D presenter shows over the game.
 #include "menu.h"
@@ -35,13 +35,13 @@ const int kRenderH[] = { 720, 1080, 1440, 2160 };
 const int kWinH[] = { 720, 900, 1080, 1200, 1440, 1620 };
 const int kMsaa[] = { 1, 2, 4, 8 };
 const int kAniso[] = { 1, 2, 4, 8, 16 };
-enum Opt { O_MODE, O_WINSIZE, O_RENDER, O_AA, O_ANISO, O_TEXF, O_UPS, O_SHARP, O_FPS, O_RUMBLE, O_BACK, O_COUNT };
+enum Opt { O_VOLUME, O_MODE, O_WINSIZE, O_RENDER, O_AA, O_ANISO, O_TEXF, O_UPS, O_SHARP, O_FPS, O_RUMBLE, O_BACK, O_COUNT };
 
 template <size_t N> int idx_of(const int (&a)[N], int v) { int best = 0; for (size_t i = 0; i < N; i++) if (std::abs(a[i] - v) < std::abs(a[best] - v)) best = (int)i; return best; }
 
 std::vector<int> win_heights() { std::vector<int> v; int mx = display_max_window_height(); for (int h : kWinH) if (h <= mx) v.push_back(h); if (v.empty()) v.push_back(mx > 240 ? mx : 720); return v; }
 
-struct Row { std::string label, value; bool enabled = true, arrows = false; };
+struct Row { std::string label, value; bool enabled = true, arrows = false; int bar = -1; };   // bar: 0..100 draws a slider bar
 
 std::string fmt(const char* f, ...) { char b[200]; va_list ap; va_start(ap, f); vsnprintf(b, sizeof b, f, ap); va_end(ap); return b; }
 
@@ -49,6 +49,7 @@ void options_rows(std::vector<Row>& rows) {
     const DispCfg& c = display_cfg();
     rows.assign(O_COUNT, Row());
     bool fs = c.fullscreen != 0;
+    rows[O_VOLUME] = { "Volume", fmt("%d%%", c.volume), true, true, c.volume };
     rows[O_MODE] = { "Display mode", fs ? "Fullscreen" : "Windowed", true, true };
     rows[O_WINSIZE] = { "Window size", fmt("%d x %d", c.win_h * 4 / 3, c.win_h), !fs, !fs };
     rows[O_RENDER] = { "Render resolution", c.render_h >= 2160 ? "2160p (4K)" : fmt("%dp", c.render_h), true, true };
@@ -67,6 +68,7 @@ void log_change(const char* what) { fprintf(stderr, "[menu] %s (saved to display
 void adjust(int row, int dir) {
     DispCfg& c = display_cfg_mut();
     switch (row) {
+    case O_VOLUME: { int nv = std::min(100, std::max(0, c.volume + dir * 5)); if (nv == c.volume) break; c.volume = nv; log_change(fmt("volume: %d%%", nv).c_str()); break; }   // the mixer in com.cpp reads it every tick
     case O_MODE: { bool on = !(c.fullscreen != 0); c.fullscreen = on; display_set_fullscreen(on); log_change(on ? "display mode: fullscreen" : "display mode: windowed"); break; }
     case O_WINSIZE: { if (c.fullscreen) break; auto v = win_heights(); int i = 0; for (size_t k = 0; k < v.size(); k++) if (std::abs(v[k] - c.win_h) < std::abs(v[i] - c.win_h)) i = (int)k;
         i = std::min((int)v.size() - 1, std::max(0, i + dir)); c.win_h = v[i]; display_set_window_height(c.win_h); log_change(fmt("window height: %d", c.win_h).c_str()); break; }
@@ -114,6 +116,7 @@ void render_menu(int cw, int ch) {
                                    notes.push_back({ "Go back to 30 fps if something looks wrong.", WARN }); }
         else notes.push_back({ "30 fps is how the game was made and is the recommended setting.", GREY });
         notes.push_back({ "Rumble: Enhanced adds combat feel; Game default is the original.", GREY });
+        notes.push_back({ "Volume changes in steps of 5; hold Left or Right to slide it.", GREY });
         notes.push_back({ "Changes apply at once and are saved to display.cfg.", GREY });
     }
     const int n = (int)rows.size();
@@ -167,6 +170,15 @@ void render_menu(int cw, int ch) {
         for (int y = ya; y < yb; y++) for (int x = pad / 2; x < pw - pad / 2; x++) put(x, y, 74, 14, 24, 238);
         for (int x = pad / 2; x < pw - pad / 2; x++) { put(x, ya, 236, 96, 80, 255); put(x, yb - 1, 236, 96, 80, 255); }
         for (int y = ya; y < yb; y++) { put(pad / 2, y, 236, 96, 80, 255); put(pw - pad / 2 - 1, y, 236, 96, 80, 255); }
+    }
+    for (int r = 0; r < n; r++) if (rows[r].bar >= 0) {                                                                                                              // slider bar (the volume row): a dark track with a red fill
+        int bh = std::max(4, fs * 3 / 10), bw = fs * 8, bx1 = pw - pad - fs * 6 - fs / 2, bx0 = bx1 - bw, by = y0 + r * rowh + (rowh - 2 - bh) / 2, fillx = bx0 + bw * rows[r].bar / 100;
+        bool en = rows[r].enabled;
+        for (int y = by; y < by + bh; y++) for (int x = bx0; x < bx1; x++) put(x, y, 40, 16, 22, 255);
+        for (int y = by; y < by + bh; y++) for (int x = bx0; x < fillx; x++) put(x, y, en ? 214 : 110, en ? 56 : 60, en ? 44 : 60, 255);
+        for (int x = bx0 - 1; x <= bx1; x++) { put(x, by - 1, 150, 52, 50, 255); put(x, by + bh, 150, 52, 50, 255); }
+        for (int y = by - 1; y <= by + bh; y++) { put(bx0 - 1, y, 150, 52, 50, 255); put(bx1, y, 150, 52, 50, 255); }
+        int kx = std::min(bx1 - 2, std::max(bx0, fillx)); for (int y = by - 3; y < by + bh + 3; y++) for (int x = kx - 2; x <= kx + 2; x++) put(x, y, 244, 226, 214, 255);   // the knob
     }
     // text
     auto draw = [&](HFONT f, const std::string& s, int x, int y, int w, int h, UINT fl, COLORREF col) { SelectObject(dc, f); SetTextColor(dc, col); RECT rc = { x, y, x + w, y + h }; DrawTextA(dc, s.c_str(), (int)s.size(), &rc, fl | DT_NOPREFIX | DT_SINGLELINE | DT_VCENTER); };

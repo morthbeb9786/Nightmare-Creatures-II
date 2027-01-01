@@ -23,11 +23,20 @@ HOW TO INSTALL
        logs, screenshots  messages for bug reports, and the pictures you take
   5. When it is done a shortcut called NMCII appears on your desktop, the unzipped download folder removes itself,
      and the launcher opens again from inside the NMCII folder with a Play button.
-  Use the desktop shortcut (or the Play button) to play.
+  Use the desktop shortcut (it opens the launcher) and press Play.
+  The install also keeps the build tools in NMCII\tools (a few hundred MB), so the launcher can update the game later without your disc.
+
+UPDATING (from version 0.7.2)
+  When the launcher opens it asks the project's GitHub release page whether a newer version exists (one small request; nothing about you is sent).
+  If there is one, the big button says UPDATE. Press it, read the message, press OK and keep the window open (about ten minutes to half an hour):
+  it downloads a small file, puts the new files in place and rebuilds the game on your PC. Your saves and settings are kept and your disc is not needed.
+  When it says Updated, the button says PLAY again. "Play anyway" starts the game without updating. "Check updates" asks again.
+  Downloaded NMCII-Update.zip by hand? Press "Update file..." and choose it (leave it zipped).
+  Installs of 0.7.0 and 0.7.1 cannot update themselves (they did not keep the build tools): run the full NMCII-Setup.zip once. Your saves stay.
 
 CONTROLS
   Keyboard and controllers work. The buttons are matched by position and can be changed: open input.cfg in the NMCII folder with Notepad.
-  Esc (or the View button on a controller) opens the menu: options (fullscreen, resolution, 30 or 60 fps, upscaling, anti-aliasing, rumble), take a screenshot, return to the game, exit.
+  Esc (or the View button on a controller) opens the menu: options (volume, fullscreen, resolution, 30 or 60 fps, upscaling, anti-aliasing, rumble), take a screenshot, return to the game, exit.
   F11 = fullscreen, F12 = save a picture (pictures go in the "screenshots" folder).
   A controller's Share button (Capture on a Switch pad, touchpad press on a PlayStation pad) and the "Take Screenshot" line in the Esc menu do the same.
   The game was made for 30 frames a second. 30 is the default, because at 60 the game's own logic misbehaves in a few places.
@@ -35,7 +44,7 @@ CONTROLS
 
 IF SOMETHING GOES WRONG
   The window stays open and says which step failed (press Details to see the messages). The messages are also saved in
-  logs\install.log inside the NMCII folder - send that file if you ask for help.
+  logs\install.log (logs\update.log for an update) inside the NMCII folder - send that file if you ask for help.
   When you play, the game writes logs\run.log in the same folder.
 
 REMOVING IT

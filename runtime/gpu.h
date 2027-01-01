@@ -8,6 +8,7 @@ struct DispCfg {
     int renderer = 1, render_h = 1440, msaa = 4, aniso = 16, tex_filter = 1, mipmaps = 1;   // the GPU renderer
     int depth_mode = 1, debug_view = 0, fps_limit = 60, logic_hz = 0, fps_movie = 60;                                                       // depth: 0 per pixel (SV_Depth), 1 per vertex; debug_view 1 = show depth as grey
     int rumble = 2;                                                                     // controller rumble: 0 off, 1 game default (only what the game itself asks for), 2 enhanced (the game's plus our combat, water and climbing rumble)
+    int volume = 100;                                                                   // master volume in percent (0..100), set in the options menu
     int upscaler = 1, sharpness = 4;                                                    // final scaling: 0 plain bilinear, 1 edge-directed upscale + contrast adaptive sharpening (0..10)
 };
 const DispCfg& display_cfg();          // reads display.cfg once

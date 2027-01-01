@@ -3,9 +3,8 @@ rem Make-Release.bat - puts the download together: release\NMCII-Setup\ and rele
 rem Run it in the x64 Native Tools Command Prompt for VS (it builds the Rust tools with cargo).
 rem The setup folder holds the launcher, the translator tools, the runtime SOURCE and a compiler. It holds nothing from the game.
 rem TOOLCHAIN and NINJA point at the compiler and ninja.exe you already use for the Mario project: change them if you moved them.
-set "TOOLCHAIN=D:\Work\NSMBUD\recomp\nsmbud-recomp-m6\toolchain"
-set "NINJA=D:\Work\NSMBUD\recomp\nsmbud-recomp-m6\tools\ninja.exe"
-if not exist "%NINJA%" set "NINJA=D:\Work\NSMBUD\recomp\nsmbud-recomp-m6\release\NSMBUD-Setup\tools\ninja.exe"
+set "TOOLCHAIN=D:\Work\NSMBUD\recomp\nsmbud-recomp-m7\toolchain"
+set "NINJA=D:\Work\NSMBUD\recomp\nsmbud-recomp-m7\tools\ninja.exe"
 cd /d "%~dp0"
 if not exist Cargo.toml cd /d "%~dp0.."
 if exist patch.txt (set /p PATCH=<patch.txt) else set "PATCH=unknown"
@@ -51,6 +50,13 @@ popd
 if not "%RC%"=="0" (echo The zip could not be made. The folder release\NMCII-Setup is complete: zip it by hand. & goto failed)
 echo.
 echo Done: release\NMCII-Setup.zip
+echo Now making the update zip (NMCII-Update.zip) that the launcher's UPDATE button downloads...
+call "%~dp0Make-Update.bat" nopause
+set "MU=%ERRORLEVEL%"
+cd /d "%TOP%"
+if not "%MU%"=="0" (echo The setup zip is fine, but the update zip failed. See logs\update.log. & goto failed)
+echo.
+echo Both are in release: NMCII-Setup.zip and NMCII-Update.zip. Put both on the same GitHub release.
 pause
 cd /d "%~dp0"
 exit /b 0

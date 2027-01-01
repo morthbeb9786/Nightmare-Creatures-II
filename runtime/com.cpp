@@ -768,7 +768,8 @@ static void snd_tick() {
                 }
             }
             static std::vector<int16_t> o; o.resize((size_t)maxn * 2);
-            for (size_t i = 0; i < o.size(); i++) { float v = acc[i]; { float a = v < 0 ? -v : v; if (a > 0.8f) { a = 0.8f + 0.2f * tanhf((a - 0.8f) / 0.2f); v = v < 0 ? -a : a; } } v = v > 1.f ? 1.f : (v < -1.f ? -1.f : v); o[i] = (int16_t)(v * 32767.f); }
+            const float vol = display_cfg().volume / 100.f, mg = vol * vol;      // n6 native73: the master volume from the options menu; percent squared, because the ear hears loudness on a curve
+            for (size_t i = 0; i < o.size(); i++) { float v = acc[i] * mg; { float a = v < 0 ? -v : v; if (a > 0.8f) { a = 0.8f + 0.2f * tanhf((a - 0.8f) / 0.2f); v = v < 0 ? -a : a; } } v = v > 1.f ? 1.f : (v < -1.f ? -1.f : v); o[i] = (int16_t)(v * 32767.f); }
             audio_out(o.data(), maxn);
         }
     }

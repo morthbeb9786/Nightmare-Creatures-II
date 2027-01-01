@@ -36,12 +36,12 @@ const DispCfg& display_cfg() {
         else if (!strcmp(k, "renderer")) g_c.renderer = v; else if (!strcmp(k, "render_height")) g_c.render_h = v; else if (!strcmp(k, "msaa")) g_c.msaa = v;
         else if (!strcmp(k, "anisotropy")) g_c.aniso = v; else if (!strcmp(k, "texture_filter")) g_c.tex_filter = v; else if (!strcmp(k, "mipmaps")) g_c.mipmaps = v;
         else if (!strcmp(k, "fps_limit")) g_c.fps_limit = v; else if (!strcmp(k, "logic_hz")) g_c.logic_hz = v; else if (!strcmp(k, "fps_movie")) g_c.fps_movie = v; else if (!strcmp(k, "depth_mode")) g_c.depth_mode = v; else if (!strcmp(k, "debug_view")) g_c.debug_view = v;
-        else if (!strcmp(k, "rumble")) g_c.rumble = v; else if (!strcmp(k, "upscaler")) g_c.upscaler = v; else if (!strcmp(k, "sharpness")) g_c.sharpness = v;
+        else if (!strcmp(k, "volume")) g_c.volume = v; else if (!strcmp(k, "rumble")) g_c.rumble = v; else if (!strcmp(k, "upscaler")) g_c.upscaler = v; else if (!strcmp(k, "sharpness")) g_c.sharpness = v;
     }
     fclose(f);
     g_c.win_h = std::min(4320, std::max(240, g_c.win_h)); g_c.render_h = std::min(4320, std::max(240, g_c.render_h));
     g_c.fps_limit = std::min(240, std::max(10, g_c.fps_limit)); if (g_c.logic_hz < 0 || g_c.logic_hz >= g_c.fps_limit) g_c.logic_hz = 0; if (g_c.fps_movie <= 0) g_c.fps_movie = g_c.fps_limit; g_c.fps_movie = std::min(240, std::max(10, g_c.fps_movie));
-    g_c.rumble = std::min(2, std::max(0, g_c.rumble)); g_c.sharpness = std::min(10, std::max(0, g_c.sharpness)); g_c.upscaler = g_c.upscaler ? 1 : 0;
+    g_c.volume = std::min(100, std::max(0, g_c.volume)); g_c.rumble = std::min(2, std::max(0, g_c.rumble)); g_c.sharpness = std::min(10, std::max(0, g_c.sharpness)); g_c.upscaler = g_c.upscaler ? 1 : 0;
     g_c.aniso = std::min(16, std::max(1, g_c.aniso)); if (g_c.msaa != 2 && g_c.msaa != 4 && g_c.msaa != 8) g_c.msaa = 1;
     fprintf(stderr, "[display] display.cfg: window_height=%d fullscreen=%d filter=%d vsync=%d gpu_present=%d renderer=%d render_height=%d msaa=%d anisotropy=%d texture_filter=%d mipmaps=%d depth_mode=%d debug_view=%d fps_limit=%d logic_hz=%d fps_movie=%d upscaler=%d sharpness=%d\n",
         g_c.win_h, g_c.fullscreen, g_c.filter, g_c.vsync, g_c.gpu_present, g_c.renderer, g_c.render_h, g_c.msaa, g_c.aniso, g_c.tex_filter, g_c.mipmaps, g_c.depth_mode, g_c.debug_view, g_c.fps_limit, g_c.logic_hz, g_c.fps_movie, g_c.upscaler, g_c.sharpness);
@@ -53,7 +53,7 @@ bool display_cfg_save() {
     const DispCfg& d = display_cfg();
     struct KV { const char* k; int v; } kv[] = { {"window_height", d.win_h}, {"fullscreen", d.fullscreen}, {"filter", d.filter}, {"vsync", d.vsync}, {"gpu_present", d.gpu_present}, {"renderer", d.renderer},
         {"render_height", d.render_h}, {"msaa", d.msaa}, {"anisotropy", d.aniso}, {"texture_filter", d.tex_filter}, {"mipmaps", d.mipmaps}, {"depth_mode", d.depth_mode}, {"debug_view", d.debug_view},
-        {"fps_limit", d.fps_limit}, {"fps_movie", d.fps_movie}, {"logic_hz", d.logic_hz}, {"upscaler", d.upscaler}, {"sharpness", d.sharpness}, {"rumble", d.rumble} };
+        {"fps_limit", d.fps_limit}, {"fps_movie", d.fps_movie}, {"logic_hz", d.logic_hz}, {"upscaler", d.upscaler}, {"sharpness", d.sharpness}, {"rumble", d.rumble}, {"volume", d.volume} };
     const int N = (int)(sizeof kv / sizeof kv[0]);
     std::vector<std::string> lines; bool done[32] = {};
     if (FILE* f = fopen("display.cfg", "rb")) {
